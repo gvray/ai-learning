@@ -3,4 +3,119 @@ title: 分词
 description: Token、BPE、词表、编码与解码
 ---
 
-# 分词
+模型不直接读文字，它读数字。分词（tokenization）是把文本切成 token、再映射到词表整数 id 的过程——它是 LLM 的入口和出口，决定了模型能处理什么语言、多大词表、如何对未见词兜底。本篇讲清 token、BPE、词表、编码/解码，以及为什么"词"不是分词的基本单位。
+
+## 从字符到 token：为什么不按词也不按字符
+
+最朴素的两种切法都有硬伤：
+
+- **按词（word-level）** → "lower" / "lowest" / "lowering" 被当成三个无关 token，学不到词缀共享；词表要覆盖所有词，中文/多语言下爆炸；OOV（词表外词）直接无法表示。
+- **按字符（char-level）** → 无 OOV，但序列太长（"hello" 5 个 token），模型要从头学字符如何组成词义，训练低效。
+
+子词（subword）取折中：常见词整体存一个 token，罕见词切成已知片段。"lowest" → "low" + "est"，既共享词缀又无 OOV。这是现代 LLM 的标准做法。
+
+## BPE：从字节对到子词
+
+字节对编码（Byte-Pair Encoding）是最主流的子词算法。训练过程：
+
+1. 把所有训练文本拆成字符序列（初始词表=字符集）。
+2. 统计相邻 token 对的出现频率，合并最高频对为新 token。
+3. 重复直到词表达目标大小。
+
+```
+训练语料片段（空格用 ▁ 表示词首）:
+▁l o w   ▁l o w e r   ▁n e w e s t   ▁w i d e s t
+
+第1轮合并最高频对 'e'+'s' → 'es':
+▁l o w   ▁l o w e r   ▁n e w es t   ▁w i d es t
+
+第2轮合并 'es'+'t' → 'est':
+▁l o w   ▁l o w e r   ▁n e w est   ▁w i d est
+
+第3轮合并 'l'+'o'+'w'? 实际看频率... 最终:
+▁low   ▁low er   ▁new est   ▁wid est
+```
+
+合并后词表里有 "▁low"、"est"、"er" 这类可复用片段。编码新文本时，按训练时学到的合并规则贪心切分——常见词整体成 token、罕见词切成已知子词。
+
+<TokenizationVisualizer />
+
+## 词表与特殊 token
+
+词表是 token↔id 的映射表。BPE 训练完得到一个固定词表（如 GPT-2 50257、LLaMA 32000）。模型训练后就绑定这个词表，换不得。
+
+特殊 token（各模型约定不同但常见）：
+- `<|endoftext|>` / `</s>` → 文档/序列结束
+- `<|im_start|>` / `<|im_end|>` → 对话轮次标记（ChatML 等格式）
+- `<pad>` → 批量训练时填充短序列
+
+词表大小是权衡：大词表覆盖广（罕见词少切、序列短）但嵌入矩阵大（参数多、显存大）；小词表省参数但序列长、罕见词切得碎。实践中 3万-15万常见。
+
+## 编码与解码
+
+**编码**（text → ids）：
+
+```python
+from transformers import AutoTokenizer
+tok = AutoTokenizer.from_pretrained("gpt2")
+ids = tok.encode("Hello world")        # [15496, 995]
+print(tok.tokenize("Hello world"))      # ['Hello', ' world']
+```
+
+注意 GPT-2 的 " world" 带前导空格——这是 BPE 把空格并入词首 token 的约定（`▁` / `Ġ`），空格不是独立 token。这导致 "world" 和 " world" 是不同 token id。
+
+**解码**（ids → text）：把 token 序列拼回去，按规则还原空格。注意：解码不保证可逆——某些规范化（大小写折叠、Unicode 归一化）在编码时丢失了信息，解码回不来。
+
+```python
+text = tok.decode(ids)                  # "Hello world"
+```
+
+## 中文与多语言：BPE 的字节级变体
+
+英文按空格切词天然方便，中文无空格、字符多。两种主流应对：
+
+- **字符级 BPE**（如早期 GPT）→ 中文字基本一个字一个 token，序列长、词表大才覆盖全。
+- **字节级 BPE**（Byte-level BPE，GPT-2 起）→ 先把文本编码成 UTF-8 字节，再在字节上跑 BPE。**关键好处：词表再小也不会 OOV**——任何字符都是字节组合，总能表示。代价是中文一个字常占 2-3 个 token（UTF-8 中文 3 字节）。
+
+这也是为什么中文用英文模型时 token 消耗大、上下文变短——同样的内容中文 token 数约为英文的 1.5-2 倍。换中文优化的词表（如 Qwen、ChatGLM）能显著缓解。
+
+## Token 数量 ≠ 字数 ≠ 词数
+
+直觉陷阱：
+
+- 英文：1 token ≈ 0.75 个词（常见词整体）。
+- 中文：1 个汉字常 = 1-3 个 token（视词表）。
+- 代码、生僻词：token 碎片化严重。
+
+为什么关心 token 数？因为模型的**上下文窗口**以 token 计（如 8K/32K/128K），API 按 token 计费。估算 token 数要用 tokenizer 实测，别按字数猜。
+
+```python
+len(tok.encode("这是一段中文测试"))   # 实际 token 数，远大于 8
+```
+
+## 常见误区
+
+- **以为模型按"词"处理文本** → 模型按 token（子词）处理，"lowest" 可能是 "low"+"est" 两个 token；词义边界和 token 边界不一定重合。
+- **忽视 OOV** → 词表外词在 word-level 直接无法表示；BPE/字节级 BPE 通过切子词避免 OOV，但要理解切法影响语义学习。
+- **混淆 "world" 和 " world"** → 前导空格并入 token 是 BPE 约定，两者是不同 id；编码时不要乱去空格。
+- **按字数估算 token/成本** → 中英文 token 密度差很大；用 tokenizer 实测。
+- **以为词表可以随便换** → 词表和嵌入矩阵绑定，换词表等于换模型；多语言优化要重训。
+- **忽视特殊 token 的作用** → `<|endoftext|>` 等是模型学会的"控制符"，格式化输入（对话模板）依赖它们，乱省会导致模型不知所云。
+- **解码当可逆** → 编码时的归一化/大小写折叠可能丢信息，解码不保证还原原文。
+
+## 实践验收
+
+- [ ] 用 `AutoTokenizer` 加载 GPT-2 和一个中文模型（如 Qwen），对比同一中文文本的 token 数，理解词表对密度的影响。
+- [ ] 手动跑 BPE 的前几轮合并（在玩具语料上），说明子词如何兼顾"无 OOV"和"共享词缀"。
+- [ ] 编码 "Hello world" 和 "Hello World"，对比 token id 差异，解释大小写和前导空格的影响。
+- [ ] 解释字节级 BPE 为何能保证无 OOV，代价是什么（中文 token 数膨胀）。
+- [ ] 找一段代码和一段中文，用 tokenizer 数 token，对比字数/token 数比例。
+- [ ] 解释对话模板里的特殊 token（如 `<|im_start|>`）如何被模型当作控制符使用。
+
+## 小结
+
+- 分词是文本↔数字的桥梁；子词（BPE）取词级和字符级折中：常见词整体、罕见词切子词，无 OOV 且共享词缀。
+- BPE 从字符起反复合并最高频对，学出可复用子词词表；编码时按学到的规则贪心切分。
+- 词表大小权衡参数量与序列长度；字节级 BPE 保证无 OOV 但中文 token 数膨胀。
+- " world" 带前导空格是 BPE 约定，和 "world" 是不同 token；解码不保证可逆。
+- token 数 ≠ 字数，中英文密度差大；上下文窗口和 API 计费都按 token 计，必须用 tokenizer 实测。

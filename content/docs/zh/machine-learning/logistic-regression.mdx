@@ -3,4 +3,111 @@ title: 逻辑回归
 description: Sigmoid、二分类、决策边界与概率输出
 ---
 
-# 逻辑回归
+[线性回归](/docs/machine-learning/linear-regression)输出连续值，但[分类问题](/docs/machine-learning/what-is-ml)要的是"属于哪类"——而且最好是概率。逻辑回归就是这个桥梁：它名字里带"回归"却做分类，用 sigmoid 把线性输出压成概率，是二分类的标配起点，也是神经网络的分类输出层原型。本篇讲清 sigmoid、概率解释、决策边界与交叉熵损失。
+
+## 从回归到分类：为什么不能直接用线性回归
+
+线性回归输出任意实数，分类要的是 0/1 或概率。直接拿线性回归做分类有两个问题：输出可能是负数或大于 1（不可能是概率），且 MSE 损失对分类不是最优（[损失篇](/docs/machine-learning/loss-optimization)会对比）。
+
+逻辑回归的思路：保留线性组合 `z = wᵀx + b`，但套一个**sigmoid** 把 z 压到 (0,1) 当概率：
+
+> σ(z) = 1 / (1 + e^(−z))
+
+```python
+def sigmoid(z):
+    return 1 / (1 + 1 / np.exp(-z))     # 注意数值稳定性，大 z 用 np.clip
+sigmoid(0)        # 0.5，决策边界
+sigmoid(10)       # ≈ 0.99995，强正类
+sigmoid(-10)      # ≈ 0.00005，强负类
+```
+
+sigmoid 的形状：z=0 时 0.5（最不确定），z 越正越接近 1，越负越接近 0，平滑单调。它把"线性打分 z"转成"正类概率 p"。下面的交互让你调 w、b 看决策边界如何随参数移动。
+
+<SigmoidDecisionBoundary />
+
+## 概率输出与决策阈值
+
+逻辑回归输出的是概率 p=P(y=1|x)，不是直接类别。要得到类别，设阈值（默认 0.5）：
+
+```python
+p = sigmoid(X @ w + b)
+y_pred = (p >= 0.5).astype(int)      # 阈值 0.5
+```
+
+阈值不一定要 0.5。**阈值是调节精确率/召回率的旋钮**：调高阈值→更倾向预测正类→精确率升召回率降（少预测但更准）；调低阈值→多预测正类→召回率升精确率降。[评估篇](/docs/machine-learning/evaluation)详讲这个权衡。
+
+```python
+from sklearn.linear_model import LogisticRegression
+model = LogisticRegression().fit(X_train, y_train)
+model.predict_proba(X_test)[:, 1]    # 正类概率，比 predict 更有用
+model.predict(X_test)                # 默认阈值 0.5 的类别
+```
+
+实战中常直接用概率排序而非硬分类——信用评分输出"违约概率"比"违约/不违约"信息量大得多。
+
+## 决策边界：线性的几何
+
+`p=0.5` 对应 `z=0`，即 `wᵀx + b = 0`。这是个**线性超平面**——在特征空间里把两类分开的直线/平面。这就是逻辑回归的"决策边界"。
+
+```python
+# 二维特征，决策边界 w1*x1 + w2*x2 + b = 0 是一条直线
+# 法向量是 w，决定方向；b 决定平移
+```
+
+关键认知：逻辑回归的决策边界是**线性的**（直线/超平面），和线性回归同源。这意味着它只能分开"线性可分"的数据——两类能用一条直线分开时才好用。环形、月牙形这类非线性可分数据，逻辑回归强行划直线会大量误分。
+
+解决：和线性回归一样，用多项式特征或换模型（树、神经网络）。
+
+```python
+from sklearn.preprocessing import PolynomialFeatures
+poly = PolynomialFeatures(degree=3, include_bias=False)
+X_poly = poly.fit_transform(X)             # 加 x1², x1*x2, x2² ... 项
+LogisticRegression().fit(X_poly, y)        # 决策边界变非线性曲线
+```
+
+"逻辑回归 + 多项式特征"得到非线性决策边界——再次体现"特征变换转化非线性"的思想。
+
+## 交叉熵损失：分类的标准损失
+
+为什么不用 MSE 拟合 0/1？MSE 对 sigmoid 的梯度在饱和区（p 接近 0 或 1）会趋零，训练停滞。分类用**交叉熵损失**：
+
+> L = −[y log(p) + (1−y) log(1−p)]
+
+直觉：真实标签 y=1 时只看 `−log(p)`——p 越接近 1（预测对）损失越小，越接近 0（预测错）损失越大且趋于无穷；y=0 时对称。这正是[概率篇](/docs/math/probability)伯努利分布的负对数似然——最大似然等价于最小化交叉熵。
+
+```python
+def bce(y, p):
+    p = np.clip(p, 1e-10, 1 - 1e-10)   # 防 log(0)
+    return -np.mean(y * np.log(p) + (1 - y) * np.log(1 - p))
+```
+
+交叉熵配 sigmoid 有个漂亮性质：梯度简化成 `p − y`——预测概率和真实标签的差。这让梯度不在饱和区消失，训练稳定。这条性质是神经网络用 sigmoid+交叉熵的数学根基。
+
+多分类推广：softmax + 多类交叉熵。softmax 是 sigmoid 的多类推广，把 K 个得分归一化成 K 个概率（和为 1）。这就是 [Transformer](/docs/transformers-llm/transformer-architecture) 输出层、图像分类网络输出层的标准配置。
+
+## 常见误区
+
+- **以为逻辑回归是回归** → 名字误导，它做分类。叫"回归"因历史沿用（用回归方法拟合概率）。
+- **直接用 `predict` 不看概率** → 损失信息。`predict_proba` 给概率，能排序、调阈值、算期望，比硬分类有用得多。
+- **阈值死守 0.5** → 0.5 是默认值不是最优值。类别不平衡、代价不对称时要调阈值（[评估篇](/docs/machine-learning/evaluation)）。
+- **拿逻辑回归分非线性可分数据** → 决策边界是线性直线，环形/月牙数据会大量误分。加多项式特征或换模型。
+- **用 MSE 做分类损失** → sigmoid 饱和区梯度消失、训练停滞。分类用交叉熵。
+- **忽略类别不平衡** → 90% 正样本时模型全预测正类也有 90% 准确率，要用 `class_weight` 或换指标。
+- **忘记 `predict_proba` 的校准** → 逻辑回归概率通常校准较好，但树模型/朴素贝叶斯不一定；需要可靠概率时做 Platt scaling 或 isotonic 校准。
+
+## 实践验收
+
+- [ ] 手写 sigmoid，画出 z 在 [−6,6] 的曲线，标注 z=0 时 p=0.5。
+- [ ] 用 `LogisticRegression` 拟合一个二分类数据，对比 `predict` 和 `predict_proba` 的输出。
+- [ ] 调决策阈值（0.3、0.5、0.7），观察精确率和召回率如何变化，解释权衡。
+- [ ] 构造一个非线性可分数据（如月牙形），用普通逻辑回归和多项式特征逻辑回归对比决策边界。
+- [ ] 手写交叉熵损失，验证 y=1 时 p→0 损失趋于无穷；解释为何配 sigmoid 梯度是 `p−y`。
+- [ ] 解释 softmax 与多类交叉熵的关系，说明它如何从二分类 sigmoid 推广。
+
+## 小结
+
+- 逻辑回归 = 线性组合 + sigmoid，把实数得分压成 (0,1) 概率；名字带回归实做分类。
+- 输出概率而非硬类别，阈值可调以权衡精确率/召回率；用 `predict_proba` 比用 `predict` 更有价值。
+- 决策边界是线性超平面，只能分线性可分数据；多项式特征可得非线性边界。
+- 损失用交叉熵（伯努利负对数似然），配 sigmoid 梯度为 `p−y`，不在饱和区消失——神经网络分类层的原型。
+- 多分类推广为 softmax + 多类交叉熵，是分类网络输出层的标准配置。

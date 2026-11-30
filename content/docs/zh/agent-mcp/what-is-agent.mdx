@@ -3,4 +3,111 @@ title: Agent 是什么
 description: Agent 的定义、Workflow 与 Agent 的区别、适用边界
 ---
 
-# Agent 是什么
+前面学的 RAG、工具调用都是"单轮调用 LLM"——给一个输入，拿一个输出。但很多任务不是一轮能完成的：要查信息、要思考、要分步执行、要根据中间结果调整。Agent 就是让 LLM 在循环中自主完成多步任务的形态。本篇讲清 Agent 的定义、与 Workflow 的区别和适用边界。
+
+## Agent 的定义
+
+Agent = **LLM + 工具 + 循环 + 自主决策**。
+
+```
+while 未完成:
+    观察（当前状态 + 工具返回）
+    思考（决定下一步做什么）
+    行动（调工具或给答案）
+```
+
+和单轮 LLM 调用的区别：Agent 让 LLM **自己决定下一步做什么**，而非人事先规定好流程。LLM 在循环里反复"观察→思考→行动"，直到完成任务或该求助人类。
+
+```python
+def agent_loop(goal, tools, max_steps=20):
+    messages = [{"role": "user", "content": goal}]
+    for _ in range(max_steps):
+        resp = llm(messages, tools=tools)
+        if resp.is_final_answer:
+            return resp.text
+        result = execute_tool(resp.tool_call)   # 执行模型选的工具
+        messages.append(tool_result(result))    # 结果回传，继续循环
+    return "未能在步数内完成"
+```
+
+关键：**流程不是写死的，是 LLM 在运行时根据情况动态决定的**。这是 Agent 和 Workflow 的核心区别。
+
+## Workflow vs Agent
+
+**Workflow（工作流）** → 人预先编排好步骤，LLM 在固定节点被调用。流程是确定的，LLM 只填各节点的"智能"。
+
+```
+[取查询] → [检索] → [LLM 生成答案] → [输出]     # 固定流水线，RAG 就是 workflow
+```
+
+**Agent** → LLM 自己决定流程。给它目标和工具，它自己规划步骤、选择工具、判断是否完成。
+
+| 维度 | Workflow | Agent |
+|---|---|---|
+| 流程 | 人写死 | LLM 动态决定 |
+| 可控性 | 强（每步可预测） | 弱（行为不确定） |
+| 灵活度 | 低（只走预设路径） | 高（应对意外情况） |
+| 成本 | 低（固定步数） | 高（步数不定、多轮 LLM） |
+| 适合 | 流程明确的任务 | 步骤不定、需探索的任务 |
+
+**判断该用哪个**：能预先列出步骤的用 Workflow（更可控更便宜）；步骤无法预知、需要根据中间结果灵活调整的用 Agent。
+
+很多生产系统是**混合**：主体 Workflow 编排，关键节点用 Agent 处理需要灵活决策的部分。别为炫技全用 Agent——多数任务 Workflow 够且更好控。
+
+## Agent 的能力来源
+
+Agent 能"做事"靠三件套：
+
+- **工具** → [工具调用](/docs/llm-engineering/tool-calling)让 Agent 能查数据、调 API、执行代码。工具是 Agent 的"手"。
+- **规划** → [规划篇](/docs/agent-mcp/planning)让 Agent 能分解复杂任务、按步执行。规划是 Agent 的"脑"。
+- **记忆** → [状态管理篇](/docs/agent-mcp/state-management)让 Agent 记住中间结果、跨步骤保持上下文。记忆是 Agent 的"短期/长期记忆"。
+
+没有工具的 Agent 只能说话不能做事；没有规划的 Agent 会漫无目的乱调工具；没有记忆的 Agent 每步都忘前面做了什么。
+
+## Agent 的典型形态
+
+- **ReAct** → 推理+行动交替（Thought → Action → Observation 循环），[规划篇](/docs/agent-mcp/planning)详讲。
+- **Plan-and-Execute** → 先规划完整步骤再执行，比 ReAct 更有全局观。
+- **工具型 Agent** → 主靠调工具完成任务（如数据分析 Agent 调 SQL/Python）。
+- **多 Agent** → [多 Agent 篇](/docs/agent-mcp/multi-agent)多个 Agent 分工协作。
+
+## Agent 的适用边界
+
+Agent 强大但有代价——不确定、贵、慢、难控。适用边界：
+
+**适合 Agent**：
+- 步骤无法预知（探索性任务，如"调研某技术现状并写报告"）。
+- 需要根据中间结果调整策略（如调试代码，要根据报错改方向）。
+- 工具组合方式不固定（如复杂客服，要按用户情况查不同系统）。
+
+**不适合 Agent**：
+- 流程明确（用 Workflow 更可控更便宜）。
+- 简单单轮任务（直接调 LLM 够，不需要循环）。
+- 高确定性要求（Agent 行为不确定，不能用在必须可控的场景）。
+- 成本敏感（Agent 多轮 LLM 调用，比单轮贵很多）。
+
+**经验法则**：先用最简单方案（单轮 LLM → Workflow → Agent），不够再升级。Agent 是最后手段，不是默认选择。
+
+## 常见误区
+
+- **把 Agent 当默认** → 多数任务 Workflow 或单轮 LLM 够；Agent 是步骤不定时的最后手段，更贵更难控。
+- **Workflow 和 Agent 分不清** → 流程人写死是 Workflow、LLM 动态决定是 Agent；能编排步骤的别用 Agent。
+- **Agent 没工具** → 没工具的 Agent 只能说话不能做事；工具是 Agent 的"手"。
+- **Agent 没规划** → 不规划就乱调工具、漫无目的；规划给 Agent 全局方向。
+- **忽视不确定性** → Agent 行为不确定，高可控场景不能用；要设 max_steps、人工审批兜底。
+- **Agent = 多轮 LLM** → 不是简单循环，核心是 LLM 自主决策下一步；固定步骤的多轮调用是 Workflow 不是 Agent。
+
+## 实践验收
+
+- [ ] 解释 Agent 的定义（LLM+工具+循环+自主决策），和单轮 LLM 调用的区别。
+- [ ] 对比 Workflow 和 Agent（流程/可控/灵活/成本/适合场景），判断一个任务该用哪个。
+- [ ] 说明 Agent 的能力来源（工具=手、规划=脑、记忆=记忆），缺一个会怎样。
+- [ ] 举一个适合 Agent 和一个不适合 Agent 的例子，说明判断依据。
+- [ ] 解释为什么"先用简单方案（单轮→Workflow→Agent）不够再升级"是正确策略。
+
+## 小结
+
+- Agent = LLM + 工具 + 循环 + 自主决策；核心是 LLM 运行时动态决定流程，而非人事先编排。
+- Workflow 人写死流程（可控、便宜、低灵活），Agent LLM 动态决定（不确定、贵、高灵活）；能编排步骤用 Workflow，步骤不定用 Agent。
+- Agent 靠三件套：工具（手）、规划（脑）、记忆；能力来自这三者的配合。
+- Agent 适合探索性/需灵活调整/工具组合不定的任务；不适合流程明确/简单/高确定/成本敏感场景；先用简单方案不够再升级。

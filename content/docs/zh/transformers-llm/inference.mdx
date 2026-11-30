@@ -3,4 +3,141 @@ title: 推理
 description: 自回归生成、Temperature、Top-k/Top-p、Prefill、Decode 与 KV Cache
 ---
 
-# 推理
+[从零构建篇](/docs/transformers-llm/build-from-scratch)用了最朴素的贪心采样。真实 LLM 推理要复杂得多：怎么采样让生成多样且可控、为什么推理分两个阶段（prefill/decode）、KV cache 如何避免重复计算。本篇讲清这些，让你理解 LLM 推理的速度和成本从哪来。
+
+## 自回归生成：一次一个 token
+
+LLM 生成是自回归的：给定 prompt，预测下一个 token、拼回输入、再预测下一个，循环直到结束。
+
+```python
+@torch.no_grad()
+def generate(model, prompt_ids, max_new=100):
+    ids = prompt_ids
+    for _ in range(max_new):
+        logits = model(ids)[:, -1]          # 只取最后一位的 logits
+        next_id = sample(logits)            # 采样（见下文）
+        ids = torch.cat([ids, next_id], dim=1)
+    return ids
+```
+
+关键特征：**每生成一个 token 就要把整个序列重新喂进模型前向一次**。序列越长、前向越慢——这是 KV cache 要解决的痛点。
+
+## 采样策略：从贪心到可控随机
+
+**贪心解码**（argmax）→ 每步取概率最高的 token。问题：生成确定、重复、呆板。
+
+**Temperature** → 给 logits 除以 T 再 softmax：
+
+```
+P(t) = softmax(logits / T)
+```
+
+- T→0：趋近贪心（概率尖峰），确定保守。
+- T=1：原始分布。
+- T→∞：趋近均匀，随机混乱。
+
+低温适合事实问答（要确定）、高温适合创意写作（要多样）。下面的交互组件让你看 temperature 怎么改变分布形状。
+
+<SamplingVisualizer />
+
+**Top-k** → 只在概率最高的 k 个 token 里采样，其余置零。固定 k 个候选，砍掉长尾噪声。问题：k 是固定的，概率分布尖锐时（几个高概率）k 太大引入噪声、平坦时 k 太小丢候选。
+
+**Top-p（nucleus sampling）** → 动态选候选：按概率降序累加，取累积概率达到 p 的最小集合，其余置零。分布尖锐时候选少、平坦时候选多，自适应。p 通常 0.9-0.95。
+
+```python
+def sample_token(logits, temperature=0.8, top_p=0.9):
+    if temperature == 0:
+        return logits.argmax(dim=-1)
+    probs = F.softmax(logits / temperature, dim=-1)
+    # top-p
+    sorted_p, sorted_i = probs.sort(descending=True)
+    cum = sorted_p.cumsum(dim=-1)
+    mask = cum - sorted_p > top_p          # 超过 p 的置零（保留第一个超的）
+    sorted_p[mask] = 0
+    sorted_p = sorted_p / sorted_p.sum()   # 重归一化
+    # 采样
+    next_i = torch.multinomial(sorted_p, 1)
+    return sorted_i.gather(-1, next_i)
+```
+
+实战通常 temperature + top-p 组合：温度控制随机性、top-p 砍长尾。事实任务用低温度(0-0.3)、创意任务用高温度(0.7-1.0)+top-p。
+
+## 重复惩罚与其他控制
+
+- **repetition penalty** → 已出现 token 的概率打折，避免"我我我我"式重复。
+- **frequency/presence penalty**（OpenAI API）→ 按出现次数/是否出现惩罚，控制重复和话题转移。
+- **stop sequences** → 遇到特定字符串停止生成（如 `</output>`）。
+
+这些是工程层的生成控制，不影响模型本身，但显著影响输出质量。
+
+## Prefill 与 Decode：推理的两个阶段
+
+LLM 推理分两阶段，性能特性截然不同：
+
+**Prefill（预填）** → 处理 prompt：把整个 prompt 一次前向，算出所有位置的 KV。计算量大（要算 prompt 全部 token 的 attention），是**计算密集**的。这一步产出"首 token 延迟"（TTFT, Time To First Token）。
+
+**Decode（解码）** → 逐个生成新 token：每步只算一个新 token 的 attention。计算量小（每步一个 token），但序列在变长。是**访存密集**的——每步都要读全部历史 KV，但只产出 1 个 token，算力利用率低。
+
+为什么区分：两阶段瓶颈不同（prefill 算力、decode 访存），优化策略不同（[推理优化篇](/docs/inference-deployment/inference-optimization)的 continuous batching、PagedAttention 针对 decode 优化）。
+
+## KV Cache：避免重复计算
+
+朴素自回归的问题：生成第 N 个 token 时，前 N-1 个 token 的 K、V 在之前前向里算过了，但没存——每步都重算全部历史的 K/V，浪费。
+
+KV cache 把每层的 K、V 缓存下来，新 token 只算自己的 Q/K/V、把新 K/V 追加到 cache、用 Q 和整个 cache 的 K 算 attention：
+
+```
+无 cache:  第 N 步前向算 N 个 token 的 K/V → O(N) 每步，总 O(N²)
+有 cache:  第 N 步只算 1 个新 token 的 K/V → O(1) 每步，总 O(N)
+```
+
+```python
+# 概念示意（真实实现要处理 batch、层数、head）
+def forward_with_cache(x_new, kv_cache, layer):
+    q_new = layer.W_Q(x_new)            # 只算新 token 的 Q
+    k_new = layer.W_K(x_new)            # 新 K
+    v_new = layer.W_V(x_new)            # 新 V
+    kv_cache.k = cat([kv_cache.k, k_new])   # 追加
+    kv_cache.v = cat([kv_cache.v, v_new])
+    out = attention(q_new, kv_cache.k, kv_cache.v)  # Q 和全部历史 K/V
+    return out
+```
+
+**KV cache 的代价**：显存。每层每 token 存 K 和 V（各 d_model 维），层数 × 序列长 × d_model × 2 × batch——长上下文下 KV cache 占显存极大（[部署篇](/docs/inference-deployment/serving)详讲显存构成）。这也是量化 KV cache、PagedAttention 等优化的动机。
+
+## 推理速度的来源
+
+理解 LLM 推理慢在哪：
+
+- **首 token 延迟（TTFT）** → prefill 阶段，和 prompt 长度、模型大小有关。
+- **生成速度（tokens/s）** → decode 阶段，访存密集，受显存带宽限制（每步读全部 KV cache）。
+- **长上下文** → KV cache 大、attention O(n²)，长 prompt 慢且吃显存。
+
+优化方向（[推理优化篇](/docs/inference-deployment/inference-optimization)）：KV cache 量化、FlashAttention、continuous batching、PagedAttention 等。
+
+## 常见误区
+
+- **贪心解码当默认** → 生成刻板重复；多数场景用 temperature+top-p 采样更自然。
+- **temperature 理解反了** → 高温更随机、低温更确定；别调反。
+- **top-k 当 top-p** → top-k 固定候选数、top-p 动态按累积概率；top-p 自适应更好。
+- **忽视 prefill/decode 差异** → 两阶段瓶颈不同（算力 vs 访存），优化和指标都不同。
+- **不懂 KV cache 为何省时间** → 不缓存每步重算历史 K/V 是 O(N²)、缓存后 O(N)；但代价是显存。
+- **忽视 KV cache 显存** → 长上下文下 KV cache 占显存可能超模型权重；量化/分页是关键优化。
+- **以为生成速度只看算力** → decode 是访存密集的，瓶颈常在显存带宽而非 FLOPS。
+
+## 实践验收
+
+- [ ] 实现贪心、temperature、top-k、top-p 四种采样，对比同一 prompt 的生成多样性和质量。
+- [ ] 解释 temperature 高/低对分布形状的影响，说明事实任务和创意任务如何选温度。
+- [ ] 说明 top-p 相比 top-k 的优势（自适应候选数），手算一个 top-p 的例子。
+- [ ] 解释 prefill 和 decode 两阶段的区别（计算密集 vs 访存密集），分别对应什么指标。
+- [ ] 实现 KV cache 的概念版，对比有/无 cache 的计算量（O(N) vs O(N²)）。
+- [ ] 解释 KV cache 为何占显存、长上下文下显存压力，说明量化和 PagedAttention 的动机。
+
+## 小结
+
+- 自回归生成每步重喂整个序列，朴素实现 O(N²)；KV cache 把历史 K/V 缓存避免重算，降到 O(N)，代价是显存。
+- 采样：贪心确定但呆板；temperature 调随机性、top-k 固定候选、top-p 动态累积概率；实战 temperature+top-p 组合。
+- 推理分 prefill（处理 prompt，计算密集，决定首 token 延迟）和 decode（逐 token 生成，访存密集，决定生成速度）。
+- decode 瓶颈在显存带宽（每步读全部 KV cache），长上下文 KV cache 显存压力是量化/PagedAttention 的动机。
+- 生成控制还有 repetition/frequency penalty、stop sequences，工程层调节输出质量。

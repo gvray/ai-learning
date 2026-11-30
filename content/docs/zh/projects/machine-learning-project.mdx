@@ -1,6 +1,208 @@
 ---
 title: 机器学习预测项目
-description: 数据清洗、特征工程、基线模型、训练、评估、误差分析与推理（主线 A）
+description: 数据清洗、特征工程、基线模型、训练、评估、误差分析与推理
 ---
 
-# 机器学习预测项目
+本项目是主线 A（机器学习基础）的阶段验收：用真实数据走完一个完整 ML 项目流程，从数据到部署。项目用 Kaggle 风格的结构化数据集（如房价预测），把前面学的 pandas、特征工程、线性回归/树模型、评估、过拟合全部串起来。
+
+## 项目目标
+
+预测某地区的房屋价格（回归任务）。给定特征（面积、房龄、地段、房型等），预测房价。覆盖完整 ML 流程，验收主线 A 的所有知识点。
+
+**为什么选房价预测** → 结构化数据、回归任务经典、特征工程空间大、可逐步提升、业务好理解。
+
+## 数据集
+
+用 Kaggle 的 House Prices 数据集（或类似的结构化回归数据集）：
+
+- 训练集：带标签（房价）的特征数据。
+- 测试集：只有特征，预测房价提交。
+
+```python
+import pandas as pd
+
+train = pd.read_csv("train.csv")
+test = pd.read_csv("test.csv")
+print(train.shape, test.shape)   # (1460, 81) (1459, 80)
+print(train.info())              # 看列、类型、缺失
+print(train.describe())          # 数值列统计
+```
+
+## 第 1 步：数据探索与清洗
+
+**探索（EDA）** → 理解数据再动手：
+
+- **看目标分布** → 房价是否偏态？偏态可 log 变换让回归更好（[线性回归篇](/docs/machine-learning/linear-regression)）。
+- **看特征分布** → 数值特征的 range/skew，类别特征的 cardinality。
+- **看缺失** → 哪些列缺失多？缺失模式（随机 vs 有含义）。
+- **看相关性** → 各特征和房价的相关性，找强相关特征。
+
+```python
+import numpy as np
+# 目标偏态
+train["SalePrice"].hist()
+train["SalePrice"] = np.log1p(train["SalePrice"])   # log 变换纠偏
+
+# 缺失
+missing = train.isnull().mean().sort_values(ascending=False)
+print(missing[missing > 0])
+```
+
+**清洗**（[pandas 篇](/docs/python/pandas)）：
+
+- **处理缺失** → 数值填中位数/均值、类别填众数或"None"、缺失过多的列删。
+- **处理异常值** → 识别离群点（面积异常大、价格异常低），判断是错误还是真实极端值。
+- **纠正类型** → 数字编码的类别（如 YearBuilt）转回类别；类别列转 category。
+
+```python
+def clean(df):
+    # 缺失：数值填中位数，类别填 None
+    num_cols = df.select_dtypes("number").columns
+    cat_cols = df.select_dtypes("object").columns
+    df[num_cols] = df[num_cols].fillna(df[num_cols].median())
+    df[cat_cols] = df[cat_cols].fillna("None")
+    return df
+```
+
+## 第 2 步：特征工程
+
+特征工程决定模型上限（[特征工程篇](/docs/machine-learning/feature-engineering)）：
+
+- **派生特征** → 总面积 = 地上 + 地下；房龄 = 当前年 - 建造年；是否有地下室（布尔）。
+- **类别编码** → 低基数用 one-hot，高基数用 target/mean encoding。
+- **数值变换** → 偏态特征 log 变换。
+- **交互特征** → 质量 × 面积（高质量大房子价格更高）。
+
+```python
+def engineer(df):
+    df["TotalArea"] = df["GrLivArea"] + df["TotalBsmtSF"]   # 派生
+    df["HouseAge"] = 2024 - df["YearBuilt"]
+    df["QualArea"] = df["OverallQual"] * df["GrLivArea"]    # 交互
+    # 偏态数值 log 变换
+    skewed = df.select_dtypes("number").apply(lambda x: x.skew()).sort_values()
+    skew_cols = skewed[skewed > 0.75].index
+    df[skew_cols] = np.log1p(df[skew_cols])
+    # 类别 one-hot
+    df = pd.get_dummies(df)
+    return df
+```
+
+**关键原则** → 特征工程要防止数据泄露（[数据划分篇](/docs/machine-learning/data-spliting)）：target encoding 用训练集统计、不偷看验证集/测试集。
+
+## 第 3 步：数据划分与基线
+
+**划分** → 训练集 + 验证集（K 折交叉验证更稳）：
+
+```python
+from sklearn.model_selection import KFold, cross_val_score
+
+X, y = train.drop("SalePrice", axis=1), train["SalePrice"]
+kf = KFold(n_splits=5, shuffle=True, random_state=42)
+```
+
+**基线模型** → 先简单模型建基线，再逐步提升：
+
+```python
+from sklearn.linear_model import Ridge
+from sklearn.ensemble import RandomForestRegressor
+
+# 基线 1：岭回归（线性，[线性回归篇]）
+ridge = Ridge(alpha=10)
+score = cross_val_score(ridge, X, y, cv=kf, scoring="neg_root_mean_squared_error")
+print(f"Ridge RMSE: {-score.mean():.4f}")
+
+# 基线 2：随机森林（[树模型篇]）
+rf = RandomForestRegressor(n_estimators=100, random_state=42)
+score = cross_val_score(rf, X, y, cv=kf, scoring="neg_root_mean_squared_error")
+print(f"RF RMSE: {-score.mean():.4f}")
+```
+
+基线的意义：知道"简单模型能做到多少"，后续提升有参照。没有基线就不知道复杂模型是真的好还是白忙。
+
+## 第 4 步：模型提升
+
+从基线提升：
+
+- **梯度提升树** → XGBoost/LightGBM 通常优于随机森林，是结构化数据的王者。
+- **超参调优** → 网格/随机/贝叶斯搜索调 learning_rate、n_estimators、max_depth、正则化。
+- **集成** → 多模型加权平均或 stacking。
+- **更多特征** → 回到第 2 步加新特征，看 CV 分数是否提升。
+
+```python
+from lightgbm import LGBMRegressor
+
+lgb = LGBMRegressor(n_estimators=500, learning_rate=0.05, max_depth=6, random_state=42)
+score = cross_val_score(lgb, X, y, cv=kf, scoring="neg_root_mean_squared_error")
+print(f"LightGBM RMSE: {-score.mean():.4f}")   # 通常比基线好
+```
+
+**防过拟合**（[过拟合篇](/docs/machine-learning/overfitting)）→ 用 CV 验证、正则化、早停、别在测试集上调参。
+
+## 第 5 步：评估
+
+**指标** → 回归用 RMSE/MAE（[评估篇](/docs/machine-learning/evaluation)）。本项目 log 变换后 RMSE 要反 log 还原。
+
+```python
+from sklearn.metrics import mean_squared_error
+
+# 最终模型在验证集
+val_pred = model.predict(X_val)
+rmse = mean_squared_error(y_val, val_pred, squared=False)
+```
+
+**误差分析** → 不只看分数，看错在哪：
+
+- 按特征分桶看误差分布（某地段预测特别差？）。
+- 看最大误差的样本（为什么错——异常值？特征缺失？）。
+- 残差图（预测 vs 实际，看系统性偏差）。
+
+```python
+residuals = y_val - val_pred
+import matplotlib.pyplot as plt
+plt.scatter(val_pred, residuals)   # 残差图
+```
+
+误差分析指导下一步优化——比盲目调参有效。
+
+## 第 6 步：推理与部署
+
+训练好的模型要能推理：
+
+```python
+import joblib
+
+# 保存模型 + 特征工程管道
+joblib.dump({"model": model, "features": feature_cols}, "model.pkl")
+
+# 推理
+bundle = joblib.load("model.pkl")
+def predict(raw_input):
+    features = engineer(raw_input)[bundle["features"]]
+    return np.expm1(bundle["model"].predict(features))   # 反 log 变换
+```
+
+**管道化** → 特征工程 + 模型打包成 pipeline，保证训练和推理用同样的处理（防不一致）。
+
+## 验收标准
+
+- [ ] 完成 EDA：理解目标分布、特征缺失、相关性，log 变换纠偏。
+- [ ] 数据清洗：缺失填充、异常处理、类型纠正，无数据泄露。
+- [ ] 特征工程：派生至少 3 个新特征、类别编码、偏态变换，CV 分数提升。
+- [ ] 基线模型：岭回归 + 随机森林，记录 CV RMSE 作为基线。
+- [ ] 模型提升：LightGBM/XGBoost + 超参调优，CV 优于基线；无过拟合（CV≈验证）。
+- [ ] 评估：RMSE 达标 + 误差分析（残差图、分桶误差、最大误差样本分析）。
+- [ ] 推理：模型 + 特征工程管道化保存，推理接口可用。
+
+## 复盘要点
+
+- **特征工程 vs 模型** → 结构化数据特征工程收益常大于换模型；先榨干特征再调模型。
+- **数据泄露是常见坑** → target encoding/填充用训练集统计、划分前不做全量统计。
+- **CV 是可信的** → 别信单次划分，用 K 折 CV；在 CV 上调参不在测试集上调。
+- **误差分析 > 盲调参** → 看错在哪比试更多模型有效。
+- **管道一致性** → 训练和推理用同一套特征处理，否则线上崩。
+
+## 小结
+
+- 房价预测项目串联主线 A：EDA→清洗→特征工程→基线→提升→评估→推理。
+- 关键：特征工程收益常大于换模型、防数据泄露、用 CV 不信单次划分、误差分析指导优化、管道一致性。
+- 验收：完整流程跑通 + CV RMSE 达标 + 误差分析 + 可推理部署。

@@ -3,4 +3,125 @@ title: 本地模型
 description: 模型格式、Hugging Face 模型加载、CPU/GPU 与 GGUF
 ---
 
-# 本地模型
+前面用的都是商业 API（OpenAI/Claude），但要私有部署、控成本、保隐私或做研究，就得在本地跑模型。本篇讲清模型格式、Hugging Face 生态、CPU/GPU 选择和 GGUF 量化格式。
+
+## 为什么要本地模型
+
+商业 API 之外，本地模型解决：
+
+- **隐私** → 敏感数据不出本地（医疗、金融、内部文档）。
+- **成本** → 高频调用时自部署比 API 便宜（[成本篇](/docs/llm-engineering/cost-latency)）。
+- **可控** → 模型版本固定、不受供应商变更影响、可微调。
+- **离线** → 无网络环境可用。
+- **研究** → 访问模型权重做研究、改架构。
+
+代价：要算力（GPU 贵）、要运维、模型能力通常弱于顶级商业模型。
+
+## Hugging Face 生态
+
+Hugging Face 是模型分享的中心——多数开源模型（Llama、Qwen、Mistral、DeepSeek）发布在上面。
+
+**模型加载** → 用 `transformers` 库：
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model_id = "Qwen/Qwen2.5-7B-Instruct"
+tokenizer = AutoTokenizer.from_pretrained(model_id)
+model = AutoModelForCausalLM.from_pretrained(model_id, device_map="auto")   # 自动分配 GPU/CPU
+
+inputs = tokenizer("你好", return_tensors="pt").to(model.device)
+outputs = model.generate(**inputs, max_new_tokens=100)
+print(tokenizer.decode(outputs[0]))
+```
+
+`from_pretrained` 第一次会从 Hugging Face 下载模型到本地缓存（几 GB 到几十 GB），之后从缓存加载。
+
+**模型格式** → Hugging Face 模型默认存为 PyTorch 权重（`.bin`/`.safetensors`）+ config + tokenizer。`.safetensors` 比 `.bin` 安全（防任意代码执行）且加载快，是当前推荐格式。
+
+## 模型能跑在哪：CPU vs GPU
+
+LLM 推理是计算密集 + 访存密集，硬件决定能跑多大的模型、多快：
+
+**GPU** → 推理的标准选择。显存（VRAM）决定能放多大的模型：
+
+| 模型大小 | FP16 显存需求 | 推荐显卡 |
+|---|---|---|
+| 7B | ~14 GB | RTX 3090/4090 (24GB) |
+| 13B | ~26 GB | A100 (40GB) 或量化到 24GB |
+| 70B | ~140 GB | 多卡 A100/H100 或重度量化 |
+
+显存不够装不下模型就跑不了——这是硬约束。
+
+**CPU** → 慢但能跑（用量化格式）。适合没有 GPU 的环境、小模型、对速度不敏感的场景。CPU 跑 7B 模型每秒可能几个 token，体验差但能用。
+
+**内存 vs 显存** → 模型权重必须放进显存（GPU 推理）或内存（CPU 推理）。显存不够时部分权重可 offload 到 CPU 内存，但跨 PCIe 搬运慢，只适合应急。
+
+## GGUF：本地量化的标准格式
+
+GGUF（GPT-Generated Unified Format）是 llama.cpp 项目的模型格式，专为本地推理优化：
+
+- **单文件** → 模型权重+config+tokenizer 打包成一个 `.gguf` 文件，方便分发。
+- **量化** → 支持 INT2-INT8 量化，把模型压到原大小的 1/4-1/2，普通电脑能跑。
+- **CPU/GPU 混合** → llama.cpp 能 CPU 跑、GPU 加速、或部分层 GPU 部分层 CPU。
+
+```bash
+# 用 llama.cpp 跑 GGUF 模型
+./llama-server -m qwen2.5-7b-instruct-q4_k_m.gguf -c 4096 -ngl 33   # -ngl 33: 33 层放 GPU
+```
+
+**量化级别**（Q4 最常用）：
+
+| 量化 | 位宽 | 7B 模型大小 | 质量损失 |
+|---|---|---|---|
+| Q8_0 | 8-bit | ~7 GB | 极小 |
+| Q4_K_M | 4-bit | ~4 GB | 小（推荐平衡点） |
+| Q2_K | 2-bit | ~2.5 GB | 明显 |
+
+Q4_K_M 是多数场景的甜点——大小减半多、质量损失小、普通显卡能跑 7B-13B。[量化篇](/docs/inference-deployment/quantization)详讲原理。
+
+## 本地运行方案
+
+**llama.cpp** → C++ 写的轻量推理引擎，跑 GGUF，CPU/GPU 都支持，资源占用小。适合个人本地跑模型。
+
+**Ollama** → 封装 llama.cpp，一行命令拉模型跑（`ollama run qwen2.5`），自动选量化版。最易用的本地方案。
+
+**vLLM** → 高性能 GPU 推理引擎，生产服务用（[推理优化篇](/docs/inference-deployment/inference-optimization)）。跑 Hugging Face 格式，吞吐量高。
+
+**transformers** → 灵活但慢，适合研究/调试，不适合生产服务。
+
+选择：个人本地用 Ollama/llama.cpp，生产 GPU 服务用 vLLM，研究/调试用 transformers。
+
+## 模型选型
+
+本地模型能力差异大，选型考虑：
+
+- **能力** → 顶级开源（Llama 3、Qwen2.5、DeepSeek）接近 GPT-4 级别，小模型（1-7B）适合简单任务。
+- **语言** → 中文优先选 Qwen、DeepSeek、Yi 等中文训练充分的。
+- **大小 vs 硬件** → 显存决定上限，选能装下的最大模型（量化后）。
+- **许可证** → 部分模型限商用，确认许可证（Llama/Qwen 多数可商用）。
+- **指令微调版** → 选 `Instruct`/`Chat` 版（对话优化）而非 base 版（续写），除非做续写/微调。
+
+## 常见误区
+
+- **忽视显存约束** → 模型放不进显存就跑不了；按显存选模型大小（量化后）。
+- **base 版当对话用** → base 模型只续写不会对话；用 Instruct/Chat 版。
+- **CPU 跑大模型** → 能跑但极慢（几 token/s），体验差；大模型要 GPU。
+- **不量化硬跑** → FP16 7B 要 14GB 显存；Q4 量化后 4GB，普通显卡能跑。
+- **忽视许可证** → 部分模型限商用；商用前确认许可证。
+- **只盯模型大小不看能力** → 同样 7B 不同模型能力差很多；参考榜单但自己任务验证。
+
+## 实践验收
+
+- [ ] 用 `transformers` 加载一个 Hugging Face 模型跑推理，说明 safetensors 格式。
+- [ ] 解释显存约束（FP16 各 size 模型显存需求），按自己显卡选能跑的最大模型。
+- [ ] 用 Ollama/llama.cpp 跑一个 GGUF 量化模型，对比量化前后大小和速度。
+- [ ] 说明 Q4_K_M 为何是甜点（大小/质量/硬件平衡），对比 Q8/Q4/Q2 质量损失。
+- [ ] 给"个人本地"和"生产 GPU 服务"两个场景分别选运行方案（Ollama vs vLLM）。
+
+## 小结
+
+- 本地模型解决隐私/成本/可控/离线/研究需求；代价是算力贵、运维、能力弱于顶级商业模型。
+- Hugging Face 是模型中心，用 transformers 加载（safetensors 格式安全且快）；GPU 显存决定能跑多大模型。
+- GGUF 是本地量化标准格式（单文件+量化+CPU/GPU 混合），Q4_K_M 是大小/质量甜点。
+- 运行方案：个人本地 Ollama/llama.cpp，生产 GPU 服务 vLLM，研究调试 transformers；选型看能力/语言/硬件/许可证/Instruct 版。

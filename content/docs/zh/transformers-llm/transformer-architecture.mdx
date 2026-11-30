@@ -3,4 +3,173 @@ title: Transformer 架构
 description: 位置编码、残差连接、LayerNorm、FFN、Decoder-only 与整体数据流
 ---
 
-# Transformer 架构
+前几篇讲了 attention 和 embedding，但只有它们还组不成 Transformer。本篇把剩下五个部件——位置编码、残差连接、LayerNorm、FFN、整体数据流——拼起来，讲清 Decoder-only 架构（现代 LLM 的主流形态）怎么从输入到输出跑完一遍。
+
+## 为什么需要位置编码
+
+[Attention 机制篇](/docs/transformers-llm/attention-mechanics)的自注意力有个特性：它对输入顺序不敏感。把"猫追狗"和"狗追猫"的 token 顺序打乱，attention 的加权求和结果一样（因为 Q·Kᵀ 只看内容不看位置）。但语序显然影响语义——必须有机制注入位置信息。
+
+位置编码（Positional Encoding）给每个位置一个独特的位置向量，加到 token embedding 上：`输入表示 = token_embedding + position_embedding`。这样模型既知道"是什么词"（embedding）又知道"在哪个位置"（位置编码）。
+
+## 两种主流位置编码
+
+**绝对位置编码（如原版 Transformer、GPT-2）**：每个位置 k 有固定向量 p_k，用 sin/cos 不同频率生成：
+
+```
+PE(pos, 2i)   = sin(pos / 10000^(2i/d))
+PE(pos, 2i+1) = cos(pos / 10000^(2i/d))
+```
+
+不同维度用不同频率的 sin/cos，让每个位置的编码独特、且相对位置可被线性组合表达。这种编码是固定的（不学习），加到 embedding 上。下面的交互组件让你看 sin/cos 随位置和维度变化。
+
+<PositionalEncoding />
+
+**旋转位置编码（RoPE，LLaMA/Qwen 等主流）**：不显式加位置向量，而是根据位置旋转 Q 和 K 向量。相对位置信息通过旋转角度差自然进入 Q·Kᵀ。优势：外推性好（训练时长 2K，推理可扩到更长）、对相对位置建模更直接。RoPE 是当前 decoder-only LLM 的事实标准。
+
+选型：理解绝对位置编码的 sin/cos 直觉即可，现代模型多已转 RoPE，实战用框架默认实现。
+
+## 残差连接：让深网络可训
+
+每个子层（attention 或 FFN）都包成：`x' = x + Sublayer(x)`——输入加上子层输出。这是[深度学习篇](/docs/deep-learning/neural-network)提到的残差思想。
+
+为什么需要：
+
+- **缓解梯度消失** → 梯度可通过加法分支直传，不被层层变换衰减，深网络能训（ResNet 同理）。
+- **信息直通** → 每层是在原输入基础上"补充"信息而非"替换"，原 token 信息一路保留。
+- **稳定训练** → 没有残差，深层 Transformer 根本训不动。
+
+**所有子层都有残差**：attention、FFN 各自包残差，输入维度必须等于输出维度（所以多头注意力拼回后要 W_O 映射回 d_model）。
+
+## LayerNorm：稳定每层信号
+
+每个子层在残差前后各做一次归一化（或之后做）。LayerNorm 对一个样本的特征维归一化（减均值除标准差），让信号幅度稳定。
+
+两种放法（架构差异）：
+- **Post-LN**（原版）：`x' = LayerNorm(x + Sublayer(x))`。先残差再归一化。
+- **Pre-LN**（主流 LLM）：`x' = x + Sublayer(LayerNorm(x))`。先归一化再子层。训练更稳定，现代 LLM 多用 Pre-LN。
+
+LayerNorm 和 BatchNorm 区别：BatchNorm 沿 batch 维归一化（CNN 常用）、LayerNorm 沿特征维归一化（序列模型常用，不受 batch 大小影响、对变长序列友好）。
+
+## FFN：逐位置的非线性变换
+
+attention 让 token 间交互信息，但每个 token 自己的表示还要做非线性变换——这就是 Feed-Forward Network（FFN）：
+
+```
+FFN(x) = Dropout(Activation(x · W1 + b1) · W2 + b2)
+```
+
+```python
+class FFN(nn.Module):
+    def __init__(self, d_model, d_ff):
+        super().__init__()
+        self.fc1 = nn.Linear(d_model, d_ff)    # 升维，d_ff 通常 4*d_model
+        self.fc2 = nn.Linear(d_ff, d_model)    # 降回 d_model
+        self.act = nn.GELU()                   # 现代多用 GELU/SwiGLU
+
+    def forward(self, x):
+        return self.fc2(self.act(self.fc1(x)))
+```
+
+**关键认识**：
+- FFN 是**逐位置**的——对序列每个位置独立做同样的两层 MLP，token 间不交互（交互是 attention 的活）。
+- 先升维（d_model→4·d_model）再降回，让模型在高维空间做非线性变换、再压缩回表示。
+- FFN 占 Transformer 参数量的大头（两层线性，d_ff=4·d_model 时约 2/3 参数在 FFN）。
+- 现代变体用 SwiGLU（带门控的 GLU 变体）替代简单 GELU，效果更好，LLaMA 等用。
+
+## 一个 Decoder-only Block
+
+把上面组合成一个 Transformer block（Pre-LN 版）：
+
+```python
+class Block(nn.Module):
+    def __init__(self, d_model, n_heads, d_ff):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d_model)
+        self.attn = MultiHeadAttention(d_model, n_heads)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.ffn = FFN(d_model, d_ff)
+
+    def forward(self, x, mask=None):
+        # Pre-LN + 残差
+        x = x + self.attn(self.ln1(x), mask)    # attention 子层
+        x = x + self.ffn(self.ln2(x))           # FFN 子层
+        return x
+```
+
+一个 block = attention（token 间交互）+ FFN（逐位置变换），各带 Pre-LN 和残差。现代 LLM 堆叠几十到上百个这样的 block（GPT-3 96 层、LLaMA-70B 80 层）。
+
+## 整体数据流（Decoder-only）
+
+完整前向（从 token id 到 logits）：
+
+```
+token_ids (B, S)
+  ↓ embedding 查表
++ 位置编码              → (B, S, d_model)
+  ↓ Block × N（每层 attention + FFN + 残差 + LN）
+hidden (B, S, d_model)
+  ↓ 输出投影（通常和 embedding 矩阵权重共享）
+logits (B, S, V)        → 下一个 token 的概率分布
+```
+
+```python
+class GPT(nn.Module):
+    def __init__(self, vocab_size, d_model, n_heads, d_ff, n_layers, max_len):
+        super().__init__()
+        self.tok_emb = nn.Embedding(vocab_size, d_model)
+        self.pos_emb = nn.Embedding(max_len, d_model)   # 学习式绝对位置（GPT-2 风格）
+        self.blocks = nn.ModuleList([Block(d_model, n_heads, d_ff) for _ in range(n_layers)])
+        self.ln_f = nn.LayerNorm(d_model)
+        self.head = nn.Linear(d_model, vocab_size, bias=False)
+
+    def forward(self, ids):
+        B, S = ids.shape
+        pos = torch.arange(S, device=ids.device)
+        x = self.tok_emb(ids) + self.pos_emb(pos)       # (B, S, d_model)
+        mask = torch.tril(torch.ones(S, S, device=ids.device))  # causal mask
+        for blk in self.blocks:
+            x = blk(x, mask)
+        x = self.ln_f(x)
+        return self.head(x)                              # (B, S, V)
+```
+
+**Decoder-only 的特点**：
+- 只有 causal mask 的自注意力（单向，不看未来）。
+- 没有 cross-attention（不像 encoder-decoder 翻译模型）。
+- 训练目标：next-token prediction（[预训练篇](/docs/transformers-llm/pretraining)）。
+- 输出投影常和 embedding 矩阵**权重共享**（tied embeddings），省参数。
+
+## Decoder-only vs Encoder-Decoder vs Encoder-only
+
+- **Encoder-Decoder**（原版 Transformer、翻译）→ encoder 双向看源序列、decoder 单向生成目标、cross-attention 连接。
+- **Encoder-only**（BERT）→ 双向注意力，适合理解任务（分类、抽取），不能直接自回归生成。
+- **Decoder-only**（GPT、LLaMA、Qwen）→ 单向自注意力 + next-token 预测，能生成、规模扩展性好，是现代 LLM 主流。
+
+现代通用 LLM 几乎都是 decoder-only——结构简单、训练目标统一、scaling 效果好。
+
+## 常见误区
+
+- **以为 attention 对顺序敏感** → 自注意力本身无序，靠位置编码注入顺序；忘了位置编码模型分不清语序。
+- **残差和 LayerNorm 顺序乱** → Pre-LN（先 LN 再子层）和 Post-LN 训练稳定性差很多，现代 LLM 用 Pre-LN。
+- **FFN 当成交互层** → FFN 逐位置独立、token 间不交互；交互是 attention 的活，FFN 做非线性变换。
+- **忽视 FFN 参数占比** → FFN 两层线性占约 2/3 参数，是模型容量的重要部分；省 FFN 等于砍容量。
+- **混淆三种架构** → decoder-only（单向生成）、encoder-only（双向理解）、encoder-decoder（翻译）；现代 LLM 多是 decoder-only。
+- **位置编码乱外推** → 学习式绝对位置编码超出训练长度会失效；要外推用 RoPE 或 ALiBi 等相对位置方案。
+
+## 实践验收
+
+- [ ] 解释自注意力为何对顺序不敏感、位置编码如何注入顺序信息。
+- [ ] 画出 sin/cos 位置编码随位置和维度的变化，说明不同频率编码不同尺度位置。
+- [ ] 解释残差连接在 Transformer 里的作用（梯度直传、信息保留、稳定训练），为什么每个子层都要。
+- [ ] 区分 Pre-LN 和 Post-LN，说明现代 LLM 为何用 Pre-LN。
+- [ ] 实现 FFN，说明它是逐位置变换、占参数大头、升维降维的作用。
+- [ ] 拼出一个 Decoder-only block（attention+FFN+残差+LN），跟踪 (B,S,d_model) 的形状流转。
+- [ ] 区分 decoder-only / encoder-only / encoder-decoder 三种架构，说明现代 LLM 为何选 decoder-only。
+
+## 小结
+
+- 位置编码注入顺序信息（自注意力本身无序）：绝对 sin/cos 或旋转 RoPE（现代主流，外推好）。
+- 每个子层包残差（`x+Sublayer(x)`）+ LayerNorm：残差让深网络可训、信息直传；Pre-LN（先归一化再子层）训练更稳。
+- FFN 逐位置做升维-非线性-降维变换，token 间不交互；占 Transformer 约 2/3 参数，是容量大头。
+- 一个 block = Pre-LN+attention+残差 + Pre-LN+FFN+残差；现代 LLM 堆叠几十上百个 block。
+- Decoder-only（单向自注意力+next-token 预测）是现代 LLM 主流，结构简单、scaling 效果好。

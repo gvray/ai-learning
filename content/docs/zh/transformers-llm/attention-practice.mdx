@@ -3,4 +3,159 @@ title: Attention 实战
 description: 手写 Attention、张量形状、Padding Mask 与 Causal Mask
 ---
 
-# Attention 实战
+[机制篇](/docs/transformers-llm/attention-mechanics)给了公式，本篇落到代码：手写一个能跑的多头注意力，把张量形状每步对齐，再讲清两种 mask 的实现和用途。跟着敲一遍，attention 就不再是黑盒。
+
+## 从单头开始：形状追踪
+
+先不拆头，写最朴素的单头缩放点积注意力，重点把形状走通。设 batch=B、序列长=S、模型维度=D。
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class SingleHeadAttention(nn.Module):
+    def __init__(self, d_model):
+        super().__init__()
+        self.d_k = d_model
+        self.W_Q = nn.Linear(d_model, d_model)
+        self.W_K = nn.Linear(d_model, d_model)
+        self.W_V = nn.Linear(d_model, d_model)
+        self.W_O = nn.Linear(d_model, d_model)
+
+    def forward(self, x, mask=None):
+        # x: (B, S, D)
+        Q = self.W_Q(x)   # (B, S, D)
+        K = self.W_K(x)   # (B, S, D)
+        V = self.W_V(x)   # (B, S, D)
+
+        scores = Q @ K.transpose(-2, -1) / (self.d_k ** 0.5)  # (B, S, S)
+        if mask is not None:
+            scores = scores.masked_fill(mask == 0, float("-inf"))
+        weights = F.softmax(scores, dim=-1)   # (B, S, S) 每行和为 1
+        out = weights @ V                      # (B, S, D)
+        return self.W_O(out)                   # (B, S, D)
+```
+
+形状流：`(B,S,D) → 投影 → (B,S,D) → scores (B,S,S) → softmax → (B,S,S) → 乘V → (B,S,D)`。**scores/weights 的形状 (B,S,S) 是 attention 的标志**——行是查询位置、列是被关注位置、第 (i,j) 个元素是位置 i 对 j 的注意力权重。
+
+## 多头：拆维度不拆序列
+
+把 D 维拆成 n_heads 个 d_k=D//n_heads 维子空间。关键操作是 `view + transpose`：
+
+```python
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d_model, n_heads):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.d_k = d_model // n_heads
+        self.n_heads = n_heads
+        self.W_Q = nn.Linear(d_model, d_model)
+        self.W_K = nn.Linear(d_model, d_model)
+        self.W_V = nn.Linear(d_model, d_model)
+        self.W_O = nn.Linear(d_model, d_model)
+
+    def forward(self, x, mask=None):
+        B, S, D = x.shape
+        # 投影后拆头: (B,S,D) → (B,S,n_heads,d_k) → (B,n_heads,S,d_k)
+        Q = self.W_Q(x).view(B, S, self.n_heads, self.d_k).transpose(1, 2)
+        K = self.W_K(x).view(B, S, self.n_heads, self.d_k).transpose(1, 2)
+        V = self.W_V(x).view(B, S, self.n_heads, self.d_k).transpose(1, 2)
+
+        # scores: (B, n_heads, S, S)
+        scores = Q @ K.transpose(-2, -1) / (self.d_k ** 0.5)
+        if mask is not None:
+            # mask 形状要能广播到 (B, n_heads, S, S)
+            scores = scores.masked_fill(mask == 0, float("-inf"))
+        weights = F.softmax(scores, dim=-1)   # (B, n_heads, S, S)
+        out = weights @ V                      # (B, n_heads, S, d_k)
+
+        # 拼回头: (B,n_heads,S,d_k) → (B,S,n_heads,d_k) → (B,S,D)
+        out = out.transpose(1, 2).contiguous().view(B, S, D)
+        return self.W_O(out)                   # (B, S, D)
+```
+
+**最容易出错的两步**：
+1. `view(B, S, n_heads, d_k).transpose(1, 2)` → 把头维度提到前面，让每个头独立做 attention。注意 `view` 前要保证张量连续（`transpose` 后用 `contiguous`）。
+2. 拼回时 `transpose(1,2).contiguous().view(B,S,D)` → 头维度并回通道维。漏 `contiguous` 会报错。
+
+## Padding Mask：忽略填充位置
+
+批量训练时序列长短不一，短的补 padding token。attention 不该关注 padding 位置（它们无信息）。padding mask 把这些位置的 scores 设成 -inf：
+
+```python
+# 假设 pad_id=0，输入 token_ids (B, S)
+# mask=1 表示有效位置、0 表示 padding
+pad_mask = (token_ids != 0).unsqueeze(1).unsqueeze(2)  # (B, 1, 1, S)
+# 广播到 (B, n_heads, S, S)：所有查询位置都不关注 padding 列
+```
+
+效果：softmax 后 padding 列权重为 0，padding token 不参与聚合。**mask 形状要能广播到 (B, n_heads, S_q, S_k)**——padding mask 通常只在 K 维（列）屏蔽。
+
+## Causal Mask：不看未来
+
+自回归生成（[推理篇](/docs/transformers-llm/inference)）要求位置 i 只能看 0..i（不能看未来 token，否则训练时作弊）。causal mask 是下三角矩阵：
+
+```python
+# S 是序列长度
+causal_mask = torch.tril(torch.ones(S, S))   # 下三角为 1、上三角为 0
+# (S, S) → 广播到 (B, n_heads, S, S)
+# 上三角（未来位置）scores 置 -inf
+```
+
+效果：位置 i 只对 0..i 有非零权重，i+1..S-1（未来）权重为 0。这是 decoder-only 模型训练的核心——**没有它模型会"偷看答案"**，训练崩溃。
+
+两种 mask 可以同时用（`mask = pad_mask & causal_mask`）：既不看 padding、也不看未来。
+
+## mask 的形状广播总结
+
+mask 最终要能广播到 scores 的形状 `(B, n_heads, S_q, S_k)`：
+
+- **padding mask** 形状 `(B, 1, 1, S_k)` → 屏蔽 K 维的 padding 列。
+- **causal mask** 形状 `(1, 1, S_q, S_k)` 或 `(S, S)` → 屏蔽上三角。
+- 合并：`(B, 1, S_q, S_k)` 或逐元素与。
+
+记不住形状时，打印 `scores.shape` 和 `mask.shape`，按广播规则对齐——这是调试 attention 的第一手段。
+
+## 完整可跑的验证
+
+```python
+B, S, D, H = 2, 5, 64, 8
+x = torch.randn(B, S, D)
+mha = MultiHeadAttention(D, H)
+out = mha(x)
+print(out.shape)   # (2, 5, 64) 和输入一致
+
+# 带 causal mask
+mask = torch.tril(torch.ones(1, 1, S, S))
+out = mha(x, mask)
+print(out.shape)
+```
+
+输出形状必须和输入 `(B, S, D)` 一致——这是残差连接的要求（[架构篇](/docs/transformers-llm/transformer-architecture)）。
+
+## 常见误区
+
+- **多头 view/transpose 顺序错** → 头维度没提到前面、或拼回时漏 transpose，导致维度串味。按"投影→view(B,S,H,d_k)→transpose(1,2)→attention→transpose(1,2)→contiguous→view(B,S,D)"固定流程。
+- **漏 contiguous** → transpose 后张量不连续，直接 view 报错；拼回时要 `.contiguous()`。
+- **mask 形状错** → 没广播到 (B,n_heads,S,S)；padding mask 只在列、causal mask 是下三角，搞混会泄漏或漏看。
+- **忘记 causal mask** → decoder 训练偷看未来，损失异常低但模型实际没用。
+- **缩放用错维度** → 多头时除以 √d_k（=D/H）不是 √D；用错会让 softmax 饱和。
+- **softmax 维度错** → 必须在最后一维（K 维）归一化，让每个查询位置对所有人权重和为 1。
+
+## 实践验收
+
+- [ ] 手写单头注意力，逐步打印形状确认 (B,S,D)→(B,S,S)→(B,S,D) 的流转。
+- [ ] 扩展到多头，说清 view+transpose 拆头和拼回的两步，解释为什么头维度要提到前面。
+- [ ] 实现 padding mask，验证 padding 位置的 attention 权重为 0。
+- [ ] 实现 causal mask（下三角），验证位置 i 只对 0..i 有非零权重。
+- [ ] 合并 padding + causal mask，说明形状如何广播到 (B,n_heads,S,S)。
+- [ ] 带随机输入跑通多头注意力，确认输出形状和输入一致（满足残差连接要求）。
+
+## 小结
+
+- 单头注意力形状流：(B,S,D)→投影→(B,S,D)→scores(B,S,S)→softmax→weights(B,S,S)→乘V→(B,S,D)；(B,S,S) 是 attention 标志。
+- 多头用 view(B,S,H,d_k)+transpose(1,2) 拆头、transpose+contiguous+view 拼回；漏 contiguous 会报错。
+- padding mask 屏蔽 K 维 padding 列（形状含 S_k）；causal mask 下三角屏蔽未来（S_q×S_k）；可合并。
+- mask 要广播到 (B,n_heads,S_q,S_k)；调试时打印 scores 和 mask 形状对齐。
+- 缩放用 √d_k（=D/H 不是 D）；softmax 在最后一维归一化；输出形状须和输入一致以适配残差。

@@ -1,6 +1,230 @@
 ---
 title: RAG 文档问答项目
-description: 文档解析、分块、检索、重排、引用、评估与故障排查（主线 B）
+description: 文档解析、分块、检索、重排、引用、评估与故障排查
 ---
 
-# RAG 文档问答项目
+本项目是主线 B（LLM 应用）的阶段验收：从零搭一个文档问答系统，把前面学的文档加载、分块、embedding、向量库、检索、重排、生成、评估全部串起来。项目用一个文档集（如产品手册），实现"上传文档→提问→带引用回答"的完整 RAG。
+
+## 项目目标
+
+构建一个文档问答系统：
+
+- 输入：一组文档（PDF/Markdown）+ 用户问题。
+- 输出：基于文档的答案 + 引用来源。
+- 验收主线 B 的 RAG 全链路。
+
+**业务场景** → 产品客服/内部知识库问答：用户问"退货怎么操作"，系统检索退货政策文档，生成带引用的答案。
+
+## 架构
+
+```
+【建索引 - 离线】
+文档(PDF/MD) → 解析清洗 → 分块 → embedding → 存向量库(+元数据)
+
+【查询 - 在线】
+用户问题 → 查询改写 → 混合检索(向量+BM25) → 重排 → 组装上下文 → LLM 生成(带引用) → 答案
+```
+
+各环节对应 RAG 板块的各篇：[文档加载](/docs/rag/document-loading)、[分块](/docs/rag/chunking)、[embedding](/docs/rag/embedding-models)、[向量库](/docs/rag/vector-stores)、[检索](/docs/rag/retrieval)、[重排](/docs/rag/reranking)、[生成](/docs/rag/generation)、[评估](/docs/rag/rag-eval)。
+
+## 第 1 步：文档加载与清洗
+
+用一组产品文档（PDF + Markdown）：
+
+```python
+import pdfplumber
+from pathlib import Path
+
+def load_pdf(path):
+    chunks_text = []
+    with pdfplumber.open(path) as pdf:
+        for page_num, page in enumerate(pdf.pages, 1):
+            text = page.extract_text() or ""
+            text = clean(text)   # 清洗：去页码、压缩空白、合并断行
+            if text.strip():
+                chunks_text.append({"text": text, "source": path.name, "page": page_num})
+    return chunks_text
+
+def load_markdown(path):
+    text = Path(path).read_text()
+    return [{"text": clean(text), "source": path.name, "page": 1}]
+```
+
+**清洗要点**（[文档加载篇](/docs/rag/document-loading)）→ 去页眉页脚、压缩空白、合并断行、表格转 Markdown。每片段带元数据（来源、页码）供引用溯源。
+
+## 第 2 步：分块
+
+递归分块起步，结构化文档用结构化分块（[分块篇](/docs/rag/chunking)）：
+
+```python
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+
+splitter = RecursiveCharacterTextSplitter(
+    chunk_size=500, chunk_overlap=50,
+    separators=["\n\n", "\n", "。", ".", " "],
+)
+
+def chunk_docs(docs):
+    chunks = []
+    for doc in docs:
+        for c in splitter.split_text(doc["text"]):
+            chunks.append({
+                "text": c,
+                "source": doc["source"],
+                "page": doc["page"],
+            })
+    return chunks
+```
+
+块大小 400-600 起步，加重叠防边界丢失。给块加上下文前缀（所属标题）帮助检索。
+
+## 第 3 步：Embedding 与向量库
+
+选 embedding 模型，建索引（[embedding 篇](/docs/rag/embedding-models)、[向量库篇](/docs/rag/vector-stores)）：
+
+```python
+import chromadb
+from openai import OpenAI
+
+client = OpenAI()
+db = chromadb.PersistentClient(path="./vector_db").get_or_create_collection("docs")
+
+def embed(text):
+    return client.embeddings.create(model="text-embedding-3-small", input=text).data[0].embedding
+
+# 建索引
+for i, chunk in enumerate(chunks):
+    db.add(
+        ids=[str(i)],
+        embeddings=[embed(chunk["text"])],
+        documents=[chunk["text"]],
+        metadatas=[{"source": chunk["source"], "page": chunk["page"]}],
+    )
+```
+
+要点：查询和文档用同一模型、批处理 embedding、归一化、带元数据。
+
+## 第 4 步：检索
+
+混合检索（向量 + BM25）+ 查询改写（[检索篇](/docs/rag/retrieval)）：
+
+```python
+def retrieve(query, k=20):
+    # 向量检索
+    q_emb = embed(query)
+    vec_results = db.query(query_embeddings=[q_emb], n_results=k)
+    # BM25 检索（用 rank_bm25）
+    bm25_results = bm25_search(query, k=k)
+    # RRF 融合
+    fused = rrf_fuse([vec_results, bm25_results])
+    return fused[:k]
+```
+
+初筛召回 20 个，供重排精排。可加 HyDE（短查询生成假设答案再 embedding）提升难查询召回。
+
+## 第 5 步：重排
+
+Cross-Encoder 对初筛结果精排，取 top-5（[重排篇](/docs/rag/reranking)）：
+
+```python
+from sentence_transformers import CrossEncoder
+
+reranker = CrossEncoder("BAAI/bge-reranker-v2-m3")
+
+def rerank(query, candidates):
+    pairs = [(query, c["text"]) for c in candidates]
+    scores = reranker.predict(pairs)
+    ranked = sorted(zip(candidates, scores), key=lambda x: -x[1])
+    return [c for c, _ in ranked[:5]]
+```
+
+重排 20 个候选取 top-5——漏斗策略，检索宽进、重排精排。
+
+## 第 6 步：生成（带引用）
+
+组装上下文 + 强约束 prompt + 引用溯源（[生成篇](/docs/rag/generation)）：
+
+```python
+def generate(query, top_chunks):
+    context = "\n\n".join(
+        f"[{i+1}] 来源: {c['source']} 第{c['page']}页\n{c['text']}"
+        for i, c in enumerate(top_chunks)
+    )
+    prompt = f"""根据以下文档回答问题。每个事实后标注来源编号。
+文档中没有的信息不要编造；信息不足时说明。
+
+{context}
+
+问题: {query}"""
+    resp = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": query},
+        ],
+        temperature=0.2,   # 低温度防幻觉
+    )
+    return resp.choices[0].message.content
+```
+
+**拒答** → 检索 top-1 相似度低于阈值时拒答，而非编造。
+
+## 第 7 步：评估
+
+构建评估集，分层评估检索和生成（[RAG 评估篇](/docs/rag/rag-eval)）：
+
+```python
+eval_set = [
+    {"question": "退货期限多久？", "relevant_ids": ["12", "45"], "answer": "7 天内"},
+    # ... 几十条
+]
+
+# 检索评估：Recall@K
+def eval_retrieval(eval_set, k=5):
+    recalls = []
+    for case in eval_set:
+        retrieved = [c["id"] for c in retrieve(case["question"], k)]
+        hit = len(set(retrieved) & set(case["relevant_ids"]))
+        recalls.append(hit / len(case["relevant_ids"]))
+    return sum(recalls) / len(recalls)
+
+# 生成评估：忠实度（LLM-as-judge 检查答案事实被文档支持）
+```
+
+分层评估才能定位问题：检索 Recall 低→优化检索；检索对但答案差→优化生成。
+
+## 故障排查
+
+RAG 链路长，答错要分层诊断（[高级 RAG 篇](/docs/rag/advanced-rag)）：
+
+1. **检索对不对** → 看召回的 top-k 含不含答案。不含→检索问题（换 embedding/混合检索/查询改写）。
+2. **重排准不准** → 相关文档在 top-5 外？重排问题（换重排模型/调候选数）。
+3. **组装对不对** → 上下文被截断？组装问题（调 top-n/上下文长度）。
+4. **生成忠不忠** → 答案编造？生成问题（强约束 prompt/降温度/忠实度校验）。
+
+每步记录中间结果，没有中间结果答错只能瞎猜。
+
+## 验收标准
+
+- [ ] 文档加载：解析 PDF+MD，清洗，每片段带来源/页码元数据。
+- [ ] 分块：递归分块 400-600 字符 + 重叠，可 A/B 对比块大小。
+- [ ] embedding+向量库：建索引，查询和文档同模型，带元数据。
+- [ ] 检索：混合检索（向量+BM25 RRF 融合），Recall@5 达标。
+- [ ] 重排：Cross-Encoder 精排，对比重排前后 top-5 命中率。
+- [ ] 生成：带引用溯源 + 忠实度约束 + 拒答机制，答案可点击溯源。
+- [ ] 评估：分层评估（检索 Recall@K + 生成忠实度），定位一个答错 case 是哪环。
+- [ ] 端到端：上传文档→提问→带引用答案，完整可用。
+
+## 复盘要点
+
+- **检索是天花板** → 检索不好生成再好也白搭；先优化检索（混合检索+查询改写+重排）。
+- **分块影响整条链路** → 块大小/策略改了要重新 embedding 和评估；A/B 选最优。
+- **引用溯源是 RAG 价值** → 不只是答案，是可核查的答案；带来源元数据贯穿全程。
+- **评估分层才能定位** → 只看端到端答好不好无法诊断；分层评检索和生成。
+- **拒答是质量不是失败** → 该拒答时拒答比编造好。
+
+## 小结
+
+- RAG 文档问答项目串联主线 B：加载→分块→embedding→向量库→混合检索→重排→生成(引用)→评估。
+- 关键：检索是天花板先优化、分块影响整链路要 A/B、引用溯源贯穿全程、分层评估定位问题、拒答是质量体现。
+- 验收：全链路可用 + 检索 Recall 达标 + 答案带引用可溯源 + 分层评估能定位答错在哪环。

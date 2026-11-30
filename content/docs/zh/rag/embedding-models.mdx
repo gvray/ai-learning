@@ -3,4 +3,121 @@ title: Embedding 模型
 description: 语义向量、模型选型、维度与多语言能力
 ---
 
-# Embedding 模型
+分块后要把文本片段和查询转成向量才能做相似度检索。embedding 模型把文本映射到高维语义空间——语义相近的文本向量也相近。本篇讲清 embedding 原理、模型选型、维度和多语言。
+
+## Embedding 是什么
+
+embedding 是一段文本的**语义向量表示**：把文本压缩成一个固定维度的浮点数组（如 1536 维），语义相近的文本在向量空间中距离近。
+
+```python
+from openai import OpenAI
+client = OpenAI()
+
+emb = client.embeddings.create(model="text-embedding-3-small", input="退货怎么申请").data[0].embedding
+# emb 是一个 1536 维的 float 数组
+```
+
+关键性质：**语义相似 ⇒ 向量相近**。"退货怎么申请"和"如何办理退货"字面不同但语义相同，向量距离很近；"退货"和"天气"语义无关，向量距离远。这就是语义检索的基础——用向量距离衡量语义相似度，绕开关键词匹配的字面限制。
+
+<EmbeddingSimilarity />
+
+## 相似度度量
+
+最常用**余弦相似度**：衡量两向量方向一致性，不受向量长度影响，范围 [-1, 1]。
+
+```python
+import numpy as np
+
+def cosine(a, b):
+    return np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
+
+sim = cosine(emb_q, emb_doc)   # 越接近 1 越相似
+```
+
+部分向量库用**点积**（等价于归一化后的余弦）或**欧氏距离**（越小越相似）。生产中先归一化向量再用点积，计算最快。
+
+## 模型选型
+
+embedding 模型决定语义空间质量，选型要权衡效果、速度、成本、语言：
+
+**商业 API**：
+- **OpenAI text-embedding-3-small/large** → 效果好、多语言、易用、按量计费。small（1536 维）性价比高，large（3072 维）效果略好。
+- **Cohere embed v3** → 多语言强、支持不同输入类型（搜索/分类）。
+- **Voyage AI** → 检索任务效果领先。
+
+**开源模型**（自部署、免费、隐私）：
+- **bge-m3** → 多语言、中英文都强、支持稠密/稀疏/多向量，综合最佳之一。
+- **bge-large-zh** → 中文专精、效果好。
+- **e5/multilingual-e5** → 多语言、通用性强。
+- **gte** → 阿里达摩院，中英文都不错。
+
+选型考虑：
+- **语言** → 中文为主选 bge/e5 中文版；多语言选 bge-m3/multilingual-e5。
+- **效果 vs 成本** → 商业 API 效果稳但贵、有隐私顾虑；开源免费但要自部署算力。
+- **维度** → 高维通常效果略好但存储/检索更慢；多数场景 768-1536 够。
+- **MTEB 排行榜** → 参考权威榜单（MTEB/Chinese MTEB），但要在自己的数据上验证。
+
+## 维度
+
+embedding 维度是向量的长度（如 768、1024、1536、3072）：
+
+- **高维** → 表达能力强、效果通常略好，但存储大、检索慢。
+- **低维** → 存储小、检索快，但可能丢失语义细节。
+
+OpenAI text-embedding-3 支持**降维**：可以从 3072 维降到 256/512 维，用 MRL（Matryoshka Representation Learning）训练，降维后仍保留大部分效果——按需在效果和成本间权衡。
+
+```python
+emb = client.embeddings.create(
+    model="text-embedding-3-large", input=text, dimensions=512   # 从 3072 降到 512
+).data[0].embedding
+```
+
+## 多语言能力
+
+多语言 embedding 模型把不同语言映射到**同一语义空间**——"退货"和"return"向量相近。这对跨语言检索（中文 query 命中英文文档）至关重要。
+
+- **多语言模型** → bge-m3、multilingual-e5、OpenAI text-embedding-3 等支持几十种语言。
+- **单语言模型** → 只在训练语言上效果好，跨语言检索会失败。
+
+如果知识库含多语言文档，必须选多语言 embedding 模型，否则跨语言检索全 miss。
+
+## 对称 vs 非对称检索
+
+embedding 模型常分两种用途：
+
+- **对称检索** → 查询和文档都是长文本（找相似文档），如"找和这篇文章相似的"。
+- **非对称检索** → 短查询找长文档（RAG 主场景），如"退货"找退货政策段落。
+
+非对称检索要用**为检索训练的模型**（如 bge 用 query/passage 前缀、Cohere 支持 search_query/search_document 类型）。用通用 embedding 模型做非对称检索效果会差——查询和文档长度差异大，模型没专门学过这种匹配。
+
+## 实践建议
+
+- **查询和文档用同一模型** → embedding 空间必须一致，混用模型检索无意义。
+- **批处理 embedding** → 一次性 batch 多条文本，比逐条快得多、省 API 调用。
+- **缓存 embedding** → 文档端 embedding 算一次缓存；查询端可做语义缓存（[成本篇](/docs/llm-engineering/cost-latency)）。
+- **归一化向量** → 存库前归一化，检索时点积即余弦，最快。
+- **在自己的数据上验证** → 排行榜是参考，自己的 query-doc 对上测才准。
+
+## 常见误区
+
+- **混用不同 embedding 模型** → 语义空间不一致检索无意义；查询和文档必须同模型。
+- **用通用 embedding 做非对称检索** → RAG 是短 query 找长 doc，要用专门检索模型（query/passage 前缀）。
+- **忽视语言** → 单语言模型跨语言检索全 miss；多语言库选多语言模型。
+- **盲目追求高维** → 高维效果略好但慢且贵；多数场景 768-1536 够，可用降维。
+- **不批处理/不缓存** → 逐条 embedding 慢且贵；批处理 + 缓存文档端 embedding。
+- **只看榜单不验证** → MTEB 是参考；自己的数据上测才准。
+
+## 实践验收
+
+- [ ] 解释 embedding 的关键性质（语义相似 ⇒ 向量相近），说明它如何绕开字面匹配。
+- [ ] 用余弦相似度计算两个句子的相似度，对比语义相近 vs 无关的差异。
+- [ ] 选一个 embedding 模型（商业或开源），说明选型理由（语言/效果/成本/维度）。
+- [ ] 对比对称检索和非对称检索，说明 RAG 要用专门检索模型（query/passage 前缀）。
+- [ ] 实现批处理 embedding + 缓存，说明为什么文档端 embedding 算一次就够。
+
+## 小结
+
+- embedding 把文本映射到高维语义空间，语义相近 ⇒ 向量相近；用余弦相似度衡量（先归一化再点积最快）。
+- 选型按语言/效果/成本：商业（OpenAI/Cohere/Voyage）效果好贵、开源（bge-m3/e5/gte）免费自部署；参考 MTEB 但自己数据验证。
+- 维度权衡效果与成本（768-1536 够），可降维（MRL）；多语言库必须选多语言模型。
+- RAG 是非对称检索（短 query 找长 doc），要用专门检索模型（query/passage 前缀）；查询文档同模型、批处理、缓存、归一化。

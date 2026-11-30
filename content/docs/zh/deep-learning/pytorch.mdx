@@ -1,6 +1,190 @@
 ---
-title: PyTorch 入门
-description: Tensor、自动微分、计算图、Dataset 与 DataLoader
+title: PyTorch 基础
+description: 张量、autograd 与 nn.Module
 ---
 
-# PyTorch 入门
+[反向传播实践篇](/docs/deep-learning/backpropagation-practice)手写了前向+反向+梯度检查，工作量大且易错。PyTorch 把这些封装成张量(Tensor)、自动微分(autograd)、模块(nn.Module)三件套，你只需定义前向，`backward()` 自动算梯度。本篇讲清这三件套怎么用、对应你手写的哪些步骤，让你从"造轮子"切换到"用框架"。
+
+## 安装与张量
+
+```bash
+pip install torch
+```
+
+张量是 numpy 数组的 GPU 可加速版，且能追踪梯度。
+
+```python
+import torch
+
+x = torch.tensor([[1., 2.], [3., 4.]])   # 从列表创建
+y = torch.randn(64, 2)                    # 标准正态
+z = torch.zeros(3, 4)                     # 全 0
+
+# 和 numpy 几乎一样的操作
+a = x @ y.T                               # 矩阵乘
+b = x.sum(dim=0)                          # 沿维度求和
+c = torch.relu(x)                         # 激活函数
+
+# GPU 加速（有 CUDA 时）
+device = "cuda" if torch.cuda.is_available() else "cpu"
+x = x.to(device)
+```
+
+90% 的张量操作和 numpy 同名同语义，迁移成本极低。关键区别：张量能放 GPU、能 require_grad。
+
+## autograd：自动求梯度
+
+这是框架替代手写反向的核心。给张量设 `requires_grad=True`，PyTorch 记录所有运算构建计算图，调 `.backward()` 自动用链式法则算梯度。
+
+```python
+w = torch.tensor(0.5, requires_grad=True)
+b = torch.tensor(0.0, requires_grad=True)
+x = torch.tensor(2.0)
+y_true = torch.tensor(3.0)
+
+y = w * x + b            # 前向，自动记录计算图
+loss = (y - y_true)**2   # 损失
+loss.backward()          # 自动反向传播！
+
+print(w.grad, b.grad)    # dL/dw, dL/db 自动算好
+```
+
+对应你手写的：autograd 替代了整个 `backward()` 函数——前向时记录图、反向时自动按链式法则回传，每个参数的 `.grad` 自动填好。**你再也不用手推 dW/db/dX 公式了**。
+
+注意：
+- **梯度会累加** → 连续两次 `backward()` 前要 `optimizer.zero_grad()` 或 `w.grad=None`，否则梯度叠加。
+- **不需要梯度的推理** → 用 `with torch.no_grad():` 或 `model.eval()`，省内存、加速。
+- **标量才能 backward** → 损失是标量可直接调；如果是向量要先求和。
+
+## nn.Module：搭网络
+
+`nn.Module` 是所有层和网络的基类。继承它、在 `__init__` 定义参数、在 `forward` 写前向，反向由 autograd 自动处理。
+
+```python
+import torch.nn as nn
+
+class MLP(nn.Module):
+    def __init__(self, d_in, h, n_classes):
+        super().__init__()
+        self.fc1 = nn.Linear(d_in, h)      # 内含 W、b，自动注册参数
+        self.fc2 = nn.Linear(h, n_classes)
+
+    def forward(self, x):
+        x = torch.relu(self.fc1(x))        # 隐藏层 + ReLU
+        return self.fc2(x)                 # 输出层（logits）
+
+model = MLP(2, 64, 3)
+print(model)                               # 打印结构
+```
+
+`nn.Linear(d_in, h)` 就是一个全连接层，自动创建 W (h, d_in) 和 b (h) 并用合适方式初始化——对应你手写的 `W1 = randn(h,d_in)*sqrt(2/d_in)`。模块嵌套（如 `nn.Sequential`）会自动注册子模块的所有参数。
+
+## 损失与优化器
+
+损失函数是 `nn.Module`，优化器是 `torch.optim`：
+
+```python
+import torch.optim as optim
+
+criterion = nn.CrossEntropyLoss()          # 含 softmax，输入是 logits
+optimizer = optim.Adam(model.parameters(), lr=1e-3)
+
+# 一个 batch 的训练步骤
+logits = model(X_batch)                    # 前向（注意：不手写 softmax）
+loss = criterion(logits, y_batch)          # 损失
+optimizer.zero_grad()                      # 清旧梯度（梯度累加！）
+loss.backward()                            # 自动反向传播
+optimizer.step()                           # 用梯度更新参数
+```
+
+这四步是 PyTorch 训练的固定模板，对应你手写的：前向→损失→反向→更新。`nn.CrossEntropyLoss` 内部做 softmax+负对数似然，所以**模型 forward 输出 logits（不加 softmax）**——加了就重复了。
+
+## 数据加载
+
+`Dataset` 和 `DataLoader` 处理批量、打乱、并行加载：
+
+```python
+from torch.utils.data import TensorDataset, DataLoader
+
+dataset = TensorDataset(X_tensor, y_tensor)
+loader = DataLoader(dataset, batch_size=32, shuffle=True)
+
+for X_batch, y_batch in loader:            # 自动分批、打乱
+    ...
+```
+
+DataLoader 自动把数据切成 batch、每轮打乱顺序、支持多进程加载——这些都是手写训练循环时要自己处理的杂活。
+
+## GPU 与设备迁移
+
+```python
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = model.to(device)
+X_batch = X_batch.to(device)
+y_batch = y_batch.to(device)
+```
+
+模型和数据要在同一设备上。`model.to(device)` 把所有参数搬过去，输入张量也要单独搬。CPU 训练小网络够用，大模型必须 GPU。
+
+## 模型保存与加载
+
+```python
+torch.save(model.state_dict(), "model.pt")           # 存参数
+model.load_state_dict(torch.load("model.pt"))        # 加载参数
+```
+
+`state_dict()` 是参数字典（层名→张量）。推荐只存/加载参数（不存整个模型对象），跨版本更稳。推理时记得 `model.eval()` 关掉 dropout/BN 的训练行为。
+
+## 完整训练循环模板
+
+把上面拼起来，就是任何 PyTorch 项目的骨架：
+
+```python
+model = MLP(2, 64, 3).to(device)
+criterion = nn.CrossEntropyLoss()
+optimizer = optim.Adam(model.parameters(), lr=1e-3)
+
+for epoch in range(num_epochs):
+    model.train()                          # 训练模式
+    for X_batch, y_batch in loader:
+        X_batch, y_batch = X_batch.to(device), y_batch.to(device)
+        logits = model(X_batch)
+        loss = criterion(logits, y_batch)
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+    model.eval()                           # 评估模式
+    with torch.no_grad():                  # 不算梯度
+        val_logits = model(X_val)
+        val_acc = (val_logits.argmax(1) == y_val).float().mean()
+```
+
+[训练循环篇](/docs/deep-learning/training-loop)会细化这个模板：验证、早停、学习率调度、日志、过拟合诊断。
+
+## 常见误区
+
+- **忘记 `zero_grad()`** → 梯度累加，第二个 batch 的梯度是两个 batch 之和，训练错乱。每步前清零。
+- **模型输出加 softmax 再传 CrossEntropyLoss** → 重复 softmax。CE 内部已做 softmax，模型输出 logits 即可。
+- **推理时不 `no_grad()`/`eval()`** → 白算梯度浪费内存、dropout/BN 行为错。推理务必 `eval()`+`no_grad()`。
+- **模型和数据不在同一设备** → 报错 "Expected all tensors on the same device"。数据和模型都要 `.to(device)`。
+- **手动改 `.grad`** → 直接给 `.grad` 赋值会破坏 autograd；要干预梯度用 hook 或在 `backward` 后改。
+- **保存整个模型对象** → 跨版本/路径易断；存 `state_dict()` 更稳。
+- **混淆 `model.train()` 和 `model.eval()`** → 影响 dropout（训练随机丢、推理不丢）和 BN（训练用 batch 统计、推理用全局统计）。
+
+## 实践验收
+
+- [ ] 用 `nn.Module` 搭一个 2→64→64→3 的 MLP，对照[实践篇](/docs/deep-learning/backpropagation-practice)手写版，说明框架替你封装了哪些步骤。
+- [ ] 用 autograd 验证一个简单函数的梯度（如 `(w*x+b-y)**2` 对 w、b 的梯度），手算对比。
+- [ ] 写出 PyTorch 训练四步模板（forward→loss→zero_grad+backward→step），解释每步对应手写的什么。
+- [ ] 用 DataLoader 加载螺旋数据，训到 95%+ 准确率，对比手写版的代码量。
+- [ ] 实现模型保存/加载，说明 `state_dict()` 为何比存整个对象更稳。
+- [ ] 解释 `model.train()`/`model.eval()` 对 dropout 和 BN 的影响，说明推理为何要 `no_grad()`。
+
+## 小结
+
+- 张量 = numpy 数组的 GPU 可加速版，操作几乎同名；`requires_grad=True` 开启梯度追踪。
+- autograd 替代手写反向：前向自动记录计算图，`backward()` 自动按链式法则算梯度填入 `.grad`。
+- nn.Module 搭网络：`__init__` 定义层、`forward` 写前向，反向自动；`nn.Linear` 内含参数和初始化。
+- 训练四步模板：forward → loss → zero_grad+backward → optimizer.step()；CE 损失内部含 softmax，模型输出 logits。
+- 推理务必 `model.eval()` + `torch.no_grad()`；保存用 `state_dict()`；模型和数据要在同一设备。

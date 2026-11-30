@@ -1,6 +1,204 @@
 ---
 title: 微调与推理服务项目
-description: LoRA 微调、模型部署、性能测试、延迟与吞吐量分析（主线 C）
+description: LoRA 微调、模型部署、性能测试、延迟与吞吐量分析
 ---
 
-# 微调与推理服务项目
+本项目是主线 C（理解并运行模型）的阶段验收：拿一个开源模型，用 LoRA 微调适配特定任务，然后部署成推理服务，做性能测试和延迟/吞吐分析。把前面学的 transformers、微调、量化、推理优化、部署全部串起来。
+
+## 项目目标
+
+端到端完成"微调 → 量化 → 部署 → 测试"：
+
+- 选一个开源模型（如 Qwen2.5-7B-Instruct）。
+- 用 LoRA 在特定任务数据上微调。
+- 量化压缩后部署成 vLLM 推理服务。
+- 压测延迟和吞吐，分析性能瓶颈。
+
+**业务场景** → 通用模型在特定领域（如客服对话、代码生成）效果不够，用领域数据微调提升，再部署成生产推理服务。
+
+## 第 1 步：准备模型与数据
+
+**模型选型**（[本地模型篇](/docs/inference-deployment/local-models)）→ Qwen2.5-7B-Instruct：中文强、7B 量级单卡可跑（量化后）、Instruct 版对话优化。
+
+**微调数据** → 特定任务的 instruction 数据集：
+
+```python
+# JSONL 格式：instruction + output
+{"instruction": "客户问怎么退货，请回复", "output": "您好，退货请在收货后 7 天内申请..."}
+{"instruction": "客户问保修期，请回复", "output": "我们的产品保修期为 1 年..."}
+# 几千到几万条
+```
+
+数据质量决定微调效果——指令多样、输出规范、覆盖任务场景。宁少而精，不要脏数据。
+
+## 第 2 步：LoRA 微调
+
+LoRA 只训少量低秩矩阵，省显存省算力（[微调篇](/docs/transformers-llm/finetuning)）：
+
+```python
+from peft import LoraConfig, get_peft_model
+from transformers import AutoModelForCausalLM, TrainingArguments
+from trl import SFTTrainer
+
+model = AutoModelForCausalLM.from_pretrained(
+    "Qwen/Qwen2.5-7B-Instruct",
+    device_map="auto",
+    load_in_4bit=True,   # QLoRA：4-bit 量化加载省显存
+)
+
+lora_config = LoraConfig(
+    r=16, lora_alpha=32, lora_dropout=0.05,
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj"],   # 注意力层
+    task_type="CAUSAL_LM",
+)
+model = get_peft_model(model, lora_config)
+
+trainer = SFTTrainer(
+    model=model,
+    train_dataset=dataset,
+    dataset_text_field="text",   # 格式化后的 instruction+output
+    args=TrainingArguments(
+        output_dir="./lora-output",
+        num_train_epochs=3,
+        per_device_train_batch_size=4,
+        gradient_accumulation_steps=4,
+        learning_rate=2e-4,
+        save_strategy="epoch",
+        fp16=True,
+    ),
+)
+trainer.train()
+```
+
+**关键点**：
+
+- **QLoRA** → 4-bit 量化加载 + LoRA，7B 模型单卡 24GB 可微调。
+- **LoRA 参数** → r=16/32 够，太大过拟合；target_modules 选注意力层。
+- **学习率** → LoRA 用比全量微调高的 lr（2e-4 vs 2e-5）。
+- **防过拟合** → 小数据集 epochs 别多（2-3），看验证集 loss 早停。
+
+## 第 3 步：合并与量化
+
+微调完的 LoRA 权重要合并回基础模型，再量化部署：
+
+```python
+# 合并 LoRA 权重到基础模型
+merged = model.merge_and_unload()
+merged.save_pretrained("./merged-model")
+
+# 量化（[量化篇](/docs/inference-deployment/quantization)）
+# 方式 1：用 vLLM 直接加载量化
+# 方式 2：用 autoawq/gptq 预先量化成 INT4
+```
+
+**量化选择** → 部署用 AWQ/GPTQ INT4 量化（生产级量化格式），显存 14GB→4GB，质量损失小。或 vLLM 运行时量化。
+
+## 第 4 步：部署推理服务
+
+用 vLLM 部署 OpenAI 兼容服务（[推理优化篇](/docs/inference-deployment/inference-optimization)、[部署篇](/docs/inference-deployment/deployment)）：
+
+```bash
+python -m vllm.entrypoints.openai.api_server \
+    --model ./merged-model \
+    --quantization awq \          # 量化
+    --tensor-parallel-size 1 \    # 单卡
+    --max-model-len 4096 \        # 最大上下文
+    --gpu-memory-utilization 0.9  # 显存利用率上限
+```
+
+**部署要点**：
+
+- **OpenAI 兼容** → 下游应用用 OpenAI 客户端直接调，迁移零成本。
+- **限流** → 显存约束并发，设 max_concurrent（[部署篇](/docs/inference-deployment/deployment)）。
+- **健康检查** → `/health` 端点供探活。
+- **流式** → SSE 流式降 TTFT 感知（[流式篇](/docs/llm-engineering/streaming)）。
+
+## 第 5 步：性能测试
+
+压测推理服务（[部署篇](/docs/inference-deployment/deployment)）：
+
+```python
+import asyncio
+import time
+from openai import AsyncOpenAI
+
+client = AsyncOpenAI(base_url="http://localhost:8000/v1", api_key="dummy")
+
+async def bench(concurrency, total):
+    sem = asyncio.Semaphore(concurrency)
+    async def one():
+        async with sem:
+            t0 = time.time()
+            await client.chat.completions.create(
+                model="./merged-model",
+                messages=[{"role": "user", "content": "解释什么是 RAG"}],
+                max_tokens=200,
+            )
+            return time.time() - t0
+    latencies = await asyncio.gather(*[one() for _ in range(total)])
+    return latencies
+
+for c in [1, 4, 8, 16, 32]:
+    lats = await bench(c, 100)
+    p50, p95, p99 = percentile(lats, 50), percentile(lats, 95), percentile(lats, 99)
+    qps = len(lats) / sum(lats)
+    print(f"并发 {c}: QPS={qps:.1f} p50={p50:.2f}s p95={p95:.2f}s p99={p99:.2f}s")
+```
+
+**关键指标**：
+
+| 指标 | 说明 | 测量 |
+|---|---|---|
+| QPS | 每秒请求数 | 总请求 / 总时间 |
+| TTFT | 首 token 延迟 | 流式首字到达时间 |
+| 生成速度 | tokens/s | 输出 token / 生成耗时 |
+| p50/p95/p99 | 延迟分布 | 排序取分位 |
+| GPU 利用率 | 算力使用率 | nvidia-smi |
+| 显存占用 | 权重+KV Cache | nvidia-smi |
+
+## 第 6 步：性能分析
+
+根据压测结果分析瓶颈：
+
+**找拐点** → 逐步加并发，延迟开始飙或错误率起的并发数 = 单实例容量。如并发 16 时 p95 突然从 2s 飙到 8s → 容量约 12-16。
+
+**瓶颈定位**（[可观测性篇](/docs/inference-deployment/observability)）：
+
+- **GPU 利用率低** → 访存瓶颈（Decode 阶段），增大 batch 或量化。
+- **GPU 利用率高但 QPS 低** → 算力瓶颈，加卡或换更快的模型格式。
+- **显存接近上限** → KV Cache 占满，限制并发或减上下文长度。
+- **TTFT 高** → Prefill 慢，prompt 太长，减上下文或用前缀缓存。
+- **生成速度慢** → Decode 访存瓶颈，量化或 Speculative Decoding。
+
+**优化迭代** → 根据瓶颈优化后再压测对比：
+
+| 问题 | 优化 | 预期 |
+|---|---|---|
+| 显存不足 | INT4 量化 / 减上下文 | 并发提升 |
+| TTFT 高 | 前缀缓存 / 减 prompt | TTFT 下降 |
+| 生成慢 | 量化 / Speculative Decoding | tokens/s 提升 |
+| QPS 不足 | 增大 batch / 加卡 | QPS 提升 |
+
+## 验收标准
+
+- [ ] LoRA 微调：QLoRA 在 7B 模型上微调，验证集 loss 下降、任务效果提升。
+- [ ] 合并量化：LoRA 权重合并 + INT4 量化，显存从 14GB 降到 ~4GB，质量损失小。
+- [ ] 部署：vLLM 服务起，OpenAI 兼容 API 可调，流式可用。
+- [ ] 压测：逐步加并发测 QPS/p50/p95/p99/GPU 利用率，找到容量拐点。
+- [ ] 分析：定位瓶颈（算力/访存/显存/Prefill/Decode），至少做一轮优化并对比压测结果。
+- [ ] 微调 vs 基础模型对比：微调后任务效果优于基础模型（用评估集验证）。
+
+## 复盘要点
+
+- **QLoRA 是省显存微调利器** → 4-bit 量化加载 + LoRA，单卡微调 7B-13B。
+- **数据质量 > 数据量** → 宁少而精，脏数据微调出垃圾。
+- **微调效果要验证** → 用评估集对比微调前后，别假设微调一定更好。
+- **量化要验证质量** → 量化后跑评估，确认质量损失可接受再部署。
+- **压测找拐点** → 不压测不知道容量；按拐点设限流和扩容阈值。
+- **瓶颈定位要分层** → 算力/访存/显存/Prefill/Decode，对症下药。
+
+## 小结
+
+- 微调推理服务项目串联主线 C：选模型→LoRA微调→合并量化→vLLM部署→压测→性能分析。
+- 关键：QLoRA 省显存微调、数据质量优先、量化后验证质量、压测找容量拐点、分层定位瓶颈。
+- 验收：微调效果优于基础模型 + 量化部署显存大降质量可控 + 压测出 QPS/延迟分布 + 至少一轮瓶颈优化对比。

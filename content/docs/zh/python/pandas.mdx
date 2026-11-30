@@ -59,6 +59,8 @@ df.iloc[[0, 2]]                   # 第 0、2 行
 
 记不住时记一条：**`loc` 用标签且含两端，`iloc` 用位置且不含尾**。混用是 Pandas bug 常见源——`df.loc[2:5]` 含 5，`df.iloc[2:5]` 不含 5，结果差一行不报错。
 
+<LocIlocSelector />
+
 ## 缺失值：isna / fillna / dropna
 
 真实数据一定有缺失——CSV 空单元格、某字段可选、采集失败。Pandas 用 `NaN`（float）/ `NaT`（时间）/ `pd.NA`（新类型）表示缺失。缺失值不处理直接喂模型会炸或被当成数值乱算。

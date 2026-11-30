@@ -3,4 +3,147 @@ title: LLM API 基础
 description: 模型 API、模型选择、供应商适配与统一调用接口
 ---
 
-# LLM API 基础
+从这篇开始进入主线 B——构建 AI 应用。本篇讲 LLM 应用的入口：怎么调模型 API、怎么选模型、怎么应对多供应商差异。代码能跑通，应用才谈得上可靠。
+
+## 调用模型 API 的基本形态
+
+所有主流 LLM API 的调用形态几乎一致：发一个含 messages（对话历史）和 model 名的 POST 请求，拿回生成的回答。
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="sk-...", base_url="https://api.openai.com/v1")
+
+response = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[
+        {"role": "system", "content": "你是一个简洁的助手。"},
+        {"role": "user", "content": "用一句话解释梯度下降。"},
+    ],
+    temperature=0.7,
+)
+print(response.choices[0].message.content)
+```
+
+**messages 的角色**：
+
+- `system` → 设定模型行为（人设、约束、输出格式），对整个对话生效。
+- `user` → 用户输入。
+- `assistant` → 模型之前的回答（多轮对话要带上历史）。
+- `tool` → 工具调用返回的结果（[工具调用篇](/docs/llm-engineering/tool-calling)）。
+
+对话是这些消息的有序列表，模型根据全部历史预测下一个 assistant 回复。
+
+## OpenAI 兼容协议：事实标准
+
+OpenAI 的 Chat Completions API 已成事实标准。几乎所有开源模型服务（vLLM、Ollama、TGI）和云厂商（DeepSeek、Moonshot、通义）都提供 OpenAI 兼容接口——换 `base_url` 和 `model` 名就能切换，代码几乎不改。
+
+```python
+# DeepSeek（OpenAI 兼容）
+client = OpenAI(api_key="sk-...", base_url="https://api.deepseek.com/v1")
+response = client.chat.completions.create(model="deepseek-chat", messages=[...])
+
+# 本地 Ollama（同样兼容）
+client = OpenAI(api_key="ollama", base_url="http://localhost:11434/v1")
+response = client.chat.completions.create(model="qwen2.5:7b", messages=[...])
+```
+
+这是为什么本板块代码都用 OpenAI SDK——它不只是调 OpenAI，而是调任何兼容服务。生产中用统一抽象层（如 LiteLLM）进一步抹平差异。
+
+## 核心参数
+
+```python
+response = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[...],
+    temperature=0.7,      # 随机性，0 确定、1 多样
+    max_tokens=500,       # 最多生成多少 token
+    top_p=0.9,            # 核采样（[推理篇](/docs/transformers-llm/inference)）
+    stop=["\n\n"],        # 遇到停止序列提前结束
+    seed=42,              # 固定种子（部分供应商支持，用于可复现）
+)
+```
+
+- **temperature** → 事实/抽取任务用 0-0.3、对话/创意用 0.7-1.0。
+- **max_tokens** → 限制输出长度、控成本；别设太大（意外长输出烧钱）。
+- **top_p** → 通常和 temperature 二选一调，0.9-1.0 常用。
+- **stop** → 遇到特定字符串停止，用于控制格式（如生成到 `</end>` 停）。
+
+## 模型选择
+
+选模型考虑四个维度：
+
+| 维度 | 考量 |
+|---|---|
+| 能力 | 推理/代码/多语言等能力是否够任务用 |
+| 成本 | 输入/输出 token 单价，大模型贵 10-100 倍 |
+| 延迟 | 首 token 延迟、生成速度，影响用户体验 |
+| 上下文窗口 | 能处理多长输入（8K-2M），决定能否塞长文档 |
+
+经验：**从最小够用的模型开始**。简单分类/抽取用小模型（gpt-4o-mini、claude-haiku、deepseek-chat），复杂推理才上大模型（gpt-4o、claude-sonnet）。能力不够再升级，别一上来用最贵的。
+
+## 多供应商适配
+
+生产中不要硬编码单一供应商——价格变动、限流、故障都要能切换。两种做法：
+
+**轻量：统一 SDK** → OpenAI 兼容协议覆盖大多数场景，换 base_url/model 即可。
+
+**完整：抽象层（LiteLLM 等）** → 一套接口调所有供应商，统一错误码、重试、成本统计。
+
+```python
+# LiteLLM 示例：同一接口调不同供应商
+import litellm
+response = litellm.completion(
+    model="claude-3-5-sonnet",   # 或 "gpt-4o", "deepseek/deepseek-chat"
+    messages=[...],
+)
+```
+
+抽象层解决：供应商命名差异、参数差异（如 Anthropic 的 max_tokens 必填）、错误类型不统一、成本/ token 统计。
+
+## 异步与并发
+
+同步调用串行慢，批量处理要用异步并发：
+
+```python
+import asyncio
+from openai import AsyncOpenAI
+
+client = AsyncOpenAI(api_key="sk-...")
+
+async def ask(q):
+    r = await client.chat.completions.create(model="gpt-4o-mini", messages=[{"role":"user","content":q}])
+    return r.choices[0].message.content
+
+async def main():
+    results = await asyncio.gather(*[ask(q) for q in questions])
+```
+
+注意并发要加速率限制（[可靠性篇](/docs/llm-engineering/reliability)）——供应商有 RPM/TPM 限制，无脑并发会被限流。
+
+## 常见误区
+
+- **硬编码单一供应商** → 价格变动、故障、限流时无法切换；用抽象层或至少配置化 base_url/model。
+- **一上来用最贵模型** → 简单任务小模型够用且便宜 10-100 倍；从最小够用模型开始。
+- **忽视 messages 历史膨胀** → 多轮对话带全历史，token 累积超窗口、成本涨；要截断或压缩（[上下文工程篇](/docs/llm-engineering/context-engineering)）。
+- **temperature 用默认不调** → 事实任务用默认 1.0 输出不稳；按任务类型设。
+- **同步串行批量处理** → 慢；用异步并发 + 限流。
+- **不处理 API 错误** → 限流/超时/格式错都会抛异常；要重试、降级（[可靠性篇](/docs/llm-engineering/reliability)）。
+- **忽视 token 成本** → 长输入+大模型很快烧钱；监控 token 用量（[成本与延迟篇](/docs/llm-engineering/cost-latency)）。
+
+## 实践验收
+
+- [ ] 用 OpenAI SDK 调通一个模型（含 system/user 消息），理解 messages 各角色。
+- [ ] 用同一套代码切换两个供应商（如 OpenAI 和 DeepSeek 或本地 Ollama），体会 OpenAI 兼容协议。
+- [ ] 对比小模型和大模型在同一任务上的效果和成本，说明"从最小够用模型开始"的合理性。
+- [ ] 实现异步并发批量调用，加上简单的速率限制，说明为什么并发要限流。
+- [ ] 解释 temperature/top_p/max_tokens/stop 各参数的作用，按任务类型给出推荐值。
+- [ ] 用 LiteLLM 或自建抽象层调通三个不同供应商，说明抽象层解决什么差异。
+
+## 小结
+
+- LLM API 标准形态：messages（system/user/assistant/tool）+ model + 参数；OpenAI Chat Completions 是事实标准。
+- OpenAI 兼容协议让一套 SDK 调大多数服务（换 base_url/model）；生产用 LiteLLM 等抽象层抹平差异。
+- 模型选择四维度：能力/成本/延迟/上下文窗口；从最小够用模型开始，不够再升级。
+- 核心参数：temperature 按任务调（事实低、创意高）、max_tokens 控长度控成本、stop 控格式。
+- 批量用异步并发 + 限流；多轮对话要管理历史膨胀；所有调用都要处理错误和重试。

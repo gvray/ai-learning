@@ -3,4 +3,197 @@ title: 从零构建小模型
 description: 使用 PyTorch 构建并训练简化版 GPT，串联分词、Embedding、Attention 与训练循环
 ---
 
-# 从零构建小模型
+前面几篇分别讲了分词、embedding、attention、架构、预训练。本篇把它们全部串起来——用 PyTorch 从零搭一个能跑的 mini-GPT，在玩具语料上做 next-token 预测。代码不长，但跑通它意味着你理解了 LLM 的全链路。
+
+## 目标：字符级 mini-GPT
+
+为了能在 CPU 上几分钟跑完，用字符级分词（不做 BPE），在一段中文/英文文本上学 next-token 预测。目标不是效果好，而是**把全链路跑通**：tokenizer → embedding → 位置编码 → transformer block → loss → 训练循环 → 采样生成。
+
+## 第一步：字符级分词
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+# 玩具语料
+text = "深度学习很有趣，神经网络是核心。深度学习需要数学基础。神经网络需要数据。"
+
+# 字符级词表
+chars = sorted(set(text))
+V = len(chars)
+stoi = {c: i for i, c in enumerate(chars)}
+itos = {i: c for i, c in enumerate(chars)}
+encode = lambda s: [stoi[c] for c in s]
+decode = lambda ids: "".join(itos[i] for i in ids)
+
+data = torch.tensor(encode(text), dtype=torch.long)
+print(f"词表大小 {V}, 语料长度 {len(data)}")
+```
+
+真实模型用 BPE/字节级分词（[分词篇](/docs/transformers-llm/tokenization)），但字符级简化了流程、便于跑通。
+
+## 第二步：多头注意力（复用[实战篇](/docs/transformers-llm/attention-practice)）
+
+```python
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d_model, n_heads):
+        super().__init__()
+        self.d_k = d_model // n_heads
+        self.n_heads = n_heads
+        self.W_Q = nn.Linear(d_model, d_model)
+        self.W_K = nn.Linear(d_model, d_model)
+        self.W_V = nn.Linear(d_model, d_model)
+        self.W_O = nn.Linear(d_model, d_model)
+
+    def forward(self, x, mask=None):
+        B, S, D = x.shape
+        Q = self.W_Q(x).view(B, S, self.n_heads, self.d_k).transpose(1, 2)
+        K = self.W_K(x).view(B, S, self.n_heads, self.d_k).transpose(1, 2)
+        V = self.W_V(x).view(B, S, self.n_heads, self.d_k).transpose(1, 2)
+        scores = Q @ K.transpose(-2, -1) / (self.d_k ** 0.5)
+        if mask is not None:
+            scores = scores.masked_fill(mask == 0, float("-inf"))
+        weights = F.softmax(scores, dim=-1)
+        out = (weights @ V).transpose(1, 2).contiguous().view(B, S, D)
+        return self.W_O(out)
+```
+
+## 第三步：Transformer Block（[架构篇](/docs/transformers-llm/transformer-architecture)）
+
+```python
+class Block(nn.Module):
+    def __init__(self, d_model, n_heads, d_ff):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(d_model)
+        self.attn = MultiHeadAttention(d_model, n_heads)
+        self.ln2 = nn.LayerNorm(d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_ff), nn.GELU(), nn.Linear(d_ff, d_model)
+        )
+
+    def forward(self, x, mask=None):
+        x = x + self.attn(self.ln1(x), mask)   # Pre-LN + 残差
+        x = x + self.ffn(self.ln2(x))          # Pre-LN + 残差
+        return x
+```
+
+## 第四步：完整 mini-GPT
+
+```python
+class MiniGPT(nn.Module):
+    def __init__(self, V, d_model, n_heads, d_ff, n_layers, max_len):
+        super().__init__()
+        self.tok_emb = nn.Embedding(V, d_model)
+        self.pos_emb = nn.Embedding(max_len, d_model)   # 学习式绝对位置编码
+        self.blocks = nn.ModuleList([
+            Block(d_model, n_heads, d_ff) for _ in range(n_layers)
+        ])
+        self.ln_f = nn.LayerNorm(d_model)
+        self.head = nn.Linear(d_model, V, bias=False)
+
+    def forward(self, ids, targets=None):
+        B, S = ids.shape
+        pos = torch.arange(S, device=ids.device)
+        x = self.tok_emb(ids) + self.pos_emb(pos)
+        mask = torch.tril(torch.ones(S, S, device=ids.device))  # causal mask
+        for blk in self.blocks:
+            x = blk(x, mask)
+        x = self.ln_f(x)
+        logits = self.head(x)                    # (B, S, V)
+
+        if targets is None:
+            return logits, None
+        loss = F.cross_entropy(
+            logits[:, :-1].reshape(-1, V),       # 预测（右移）
+            targets[:, 1:].reshape(-1)           # 目标
+        )
+        return logits, loss
+```
+
+对照[预训练篇](/docs/transformers-llm/pretraining)：loss 就是 next-token prediction 的交叉熵——logits 右移一位预测、targets 去首位对齐。causal mask 保证只看前面。
+
+## 第五步：训练循环（[PyTorch 篇](/docs/deep-learning/pytorch)模板）
+
+```python
+# 超参
+d_model, n_heads, d_ff, n_layers, max_len = 64, 4, 256, 2, 32
+batch_size, epochs, lr = 16, 500, 3e-3
+
+model = MiniGPT(V, d_model, n_heads, d_ff, n_layers, max_len)
+optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+
+def get_batch(data, batch_size, max_len):
+    ix = torch.randint(0, len(data) - max_len, (batch_size,))
+    x = torch.stack([data[i:i+max_len] for i in ix])
+    y = torch.stack([data[i+1:i+max_len+1] for i in ix])
+    return x, y
+
+model.train()
+for epoch in range(epochs):
+    x, y = get_batch(data, batch_size, max_len)
+    logits, loss = model(x, y)
+    optimizer.zero_grad()
+    loss.backward()
+    optimizer.step()
+    if epoch % 100 == 0:
+        print(f"epoch {epoch}: loss={loss.item():.4f}")
+```
+
+损失应从 ln(V)≈3.x 稳定下降。玩具语料小、模型小，过拟合正常——目的是跑通不是效果。
+
+## 第六步：采样生成（[推理篇](/docs/transformers-llm/inference)基础）
+
+```python
+@torch.no_grad()
+def sample(model, prompt, max_new=20):
+    model.eval()
+    ids = torch.tensor([encode(prompt)], dtype=torch.long)
+    for _ in range(max_new):
+        logits, _ = model(ids)
+        next_id = logits[:, -1].argmax(dim=-1, keepdim=True)  # 贪心
+        ids = torch.cat([ids, next_id], dim=1)
+    return decode(ids[0].tolist())
+
+print(sample(model, "深度学习"))
+```
+
+自回归生成：每次用模型预测下一个 token、拼回输入、再预测下一个。贪心解码（argmax）最简单，[推理篇](/docs/transformers-llm/inference)会讲 temperature/top-k 等更丰富的采样。
+
+## 这个小模型教会你什么
+
+跑通这个 mini-GPT，你实际上经历了 LLM 的完整链路：
+
+1. **分词** → 字符级（真实用 BPE）。
+2. **embedding** → token + 位置编码。
+3. **attention** → 多头自注意力 + causal mask。
+4. **block** → attention + FFN + 残差 + LayerNorm。
+5. **预训练** → next-token prediction + 交叉熵。
+6. **推理** → 自回归采样。
+
+理解透这个简化版，再看 GPT/LLaMA 的源码，会发现核心结构完全一样——只是层数更多、维度更大、加了 RoPE/SwiGLU/RMSNorm 等改进。
+
+## 常见误区
+
+- **跳过手写直接用框架** → 不手写一遍，attention 的形状、causal mask、损失对齐都是黑盒；手写是理解的关键。
+- **损失不降不排查** → 检查 causal mask 是否对、loss 的右移对齐是否对、学习率是否合适。
+- **忽视过拟合** → 玩具语料必然过拟合，别用验证集评估"真实能力"；目的是跑通链路。
+- **贪心解码以为就是生成** → argmax 生成重复刻板；真实推理用 temperature/top-p 采样（[推理篇](/docs/transformers-llm/inference)）。
+- **以为这个小模型"有智能"** → 它只是背下了玩具语料的统计规律；真实能力要大规模预训练（[预训练篇](/docs/transformers-llm/pretraining)）。
+
+## 实践验收
+
+- [ ] 从零实现 MiniGPT，确认每部分对应前面章节（分词/embedding/attention/block/loss）。
+- [ ] 训练到损失稳定下降，说明为什么初始损失约 ln(V)、下降意味着模型在学。
+- [ ] 实现自回归采样，从 prompt 续写，解释贪心解码为何重复。
+- [ ] 故意去掉 causal mask，观察训练异常（模型偷看未来、损失虚低但生成无意义）。
+- [ ] 调整超参（层数、维度、头数），观察对参数量和训练速度的影响。
+- [ ] 对照真实 GPT/LLaMA 源码，指出 mini-GPT 缺了哪些改进（RoPE、SwiGLU、RMSNorm 等）。
+
+## 小结
+
+- mini-GPT 串联全链路：字符分词 → token+位置 embedding → 多头 attention(causal mask) → block(attention+FFN+残差+LN) → NTP 交叉熵 → 自回归采样。
+- 损失 = logits 右移一位预测 + targets 去首位对齐的交叉熵；初始损失约 ln(V)，下降即在学习。
+- 自回归生成：每次预测下一 token 拼回输入，贪心(argmax)最简但重复，真实推理用 temperature/top-p。
+- 跑通简化版后，真实 GPT/LLaMA 核心结构一致，只是更深更宽 + RoPE/SwiGLU/RMSNorm 等改进。
+- 目的是理解链路非效果；玩具模型必然过拟合，别当"有智能"，真实能力来自大规模预训练。

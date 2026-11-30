@@ -3,4 +3,118 @@ title: Attention 机制
 description: Q、K、V、缩放点积与多头注意力
 ---
 
-# Attention 机制
+[直觉篇](/docs/transformers-llm/attention-intuition)讲了 attention"看上下文"的思想，本篇把它变成可算的机制：Q/K/V 是什么、缩放点积怎么打分、多头为什么必要。这些公式是 Transformer 的硬核，理解透才能看懂[实战篇](/docs/transformers-llm/attention-practice)的代码和架构篇的数据流。
+
+## Q、K、V：检索的三件套
+
+直觉篇说 attention 是"信息检索"：当前 token 查询、候选 token 提供信息。这个检索被拆成三个角色，用三个线性投影从 token 向量 x 生成：
+
+- **Q（Query 查询）** → `q = x · W_Q`，当前 token "我想找什么"。
+- **K（Key 键）** → `k = x · W_K`，每个 token "我能被怎么匹配"。
+- **V（Value 值）** → `v = x · W_V`，每个 token "我要贡献的信息"。
+
+打分用 Q 和 K 的点积（查询和键匹配度），聚合用 V（贡献的信息）。
+
+```
+对位置 i:
+  分数 s_ij = q_i · k_j              (查询 i 和键 j 的点积)
+  权重 α_ij = softmax_j(s_ij)        (对所有 j 归一化)
+  输出 o_i = Σ_j α_ij · v_j          (加权聚合值)
+```
+
+为什么拆成 Q/K/V 三个投影而不是直接用 x 点积？因为"查询什么"和"提供什么信息"是不同角色——同一个 token 作为查询者和作为信息提供者，需要的表示不同。三个独立投影让模型分别学这三个角色，表达力更强。
+
+## 缩放点积注意力
+
+把上面向量化：`Attention(Q, K, V) = softmax(Q·Kᵀ / √d_k) · V`
+
+```python
+import torch.nn.functional as F
+
+def attention(Q, K, V, mask=None):
+    d_k = K.size(-1)
+    scores = Q @ K.transpose(-2, -1) / (d_k ** 0.5)   # (batch, heads, seq, seq)
+    if mask is not None:
+        scores = scores.masked_fill(mask == 0, float("-inf"))
+    weights = F.softmax(scores, dim=-1)               # 归一化
+    return weights @ V                                 # (batch, heads, seq, d_k)
+```
+
+**为什么要除以 √d_k（缩放）**：点积 `q·k = Σ q_i k_i`，当 d_k 大时数值大，softmax 会进入饱和区（最大值压成 1、其他趋 0），梯度消失。除以 √d_k 把方差拉回 1 附近，softmax 梯度健康。这是"缩放点积注意力"名字的由来。
+
+<SoftmaxScaling />
+
+**mask 的作用**：把不该看的位置分数设成 -inf，softmax 后权重为 0。[实战篇](/docs/transformers-llm/attention-practice)详讲两种 mask（padding mask 和 causal mask）。
+
+## 多头注意力：从不同子空间看
+
+一个 attention 头学一种关注模式（比如"主谓关系"）。但语言里关系多样：语法依赖、指代消解、语义关联……一个头不够。多头注意力（Multi-Head Attention）并行跑多个 attention、各自学不同模式、最后拼接：
+
+```python
+class MultiHeadAttention(nn.Module):
+    def __init__(self, d_model, n_heads):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.d_k = d_model // n_heads
+        self.n_heads = n_heads
+        self.W_Q = nn.Linear(d_model, d_model)
+        self.W_K = nn.Linear(d_model, d_model)
+        self.W_V = nn.Linear(d_model, d_model)
+        self.W_O = nn.Linear(d_model, d_model)
+
+    def forward(self, x, mask=None):
+        B, S, D = x.shape
+        # 投影并拆成 n_heads 个头: (B, S, D) → (B, n_heads, S, d_k)
+        Q = self.W_Q(x).view(B, S, self.n_heads, self.d_k).transpose(1, 2)
+        K = self.W_K(x).view(B, S, self.n_heads, self.d_k).transpose(1, 2)
+        V = self.W_V(x).view(B, S, self.n_heads, self.d_k).transpose(1, 2)
+        out = attention(Q, K, V, mask)                # (B, n_heads, S, d_k)
+        out = out.transpose(1, 2).contiguous().view(B, S, D)  # 拼回
+        return self.W_O(out)
+```
+
+**关键认识**：多头不是把 d_model 维向量复制 n 份，而是**切成 n 个 d_k=d_model/n 维子空间**，每个头在自己的子空间算 attention。总计算量和单头（d_model）相当，但能学多种模式。n_heads 通常 8/16/32。
+
+最后有个 `W_O` 输出投影，把多头拼接后的结果映射回 d_model 维，保证残差连接维度一致。
+
+## 为什么 Q/K/V 用不同投影但自注意力共享输入
+
+自注意力里 Q/K/V 都从同一个 x 投影来，但用三个不同权重矩阵 W_Q/W_K/W_V——所以投影后的 q/k/v 不同。这让"作为查询"和"作为信息源"的角色分离。
+
+交叉注意力（cross-attention）里 Q 来自一个序列（如 decoder）、K/V 来自另一个（如 encoder），用于翻译等 seq2seq 任务。Decoder-only LLM 主要用自注意力。
+
+## attention 的复杂度
+
+对序列长 n、维度 d：
+
+- **Q·Kᵀ**：n×n 矩阵，每个元素 d 维点积 → O(n²·d)。
+- **weights·V**：n×n 乘 n×d → O(n²·d)。
+- 总计 O(n²·d)，显存 O(n²)（存 attention 权重矩阵）。
+
+n 大时（长上下文）n² 爆炸：n=128K 时 attention 矩阵 160 亿个元素。这是 FlashAttention、稀疏 attention、KV cache 等优化的动机（[推理篇](/docs/transformers-llm/inference)、[推理优化篇](/docs/inference-deployment/inference-optimization)）。
+
+## 常见误区
+
+- **不理解为什么除以 √d_k** → 点积随 d_k 增大数值变大，softmax 饱和梯度消失；缩放把方差拉回 1。
+- **以为多头是复制向量** → 是把 d_model 切成 n 个子空间，每个头用 d_model/n 维算；总计算量不变。
+- **Q/K/V 用同一投影** → 那就退化成 x·xᵀ，失去角色分离；必须三个独立投影。
+- **忘记 mask** → 不加 causal mask，decoder 能"看到未来"导致训练泄漏；不加 padding mask，padding token 参与注意力污染结果。
+- **混淆自注意力和交叉注意力** → 自注意力 Q/K/V 同源；交叉注意力 Q 来自一序列、K/V 来自另一序列。
+- **忽视 O(n²)** → 长序列显存爆炸；理解这是后续优化的核心动机。
+
+## 实践验收
+
+- [ ] 写出缩放点积注意力公式，解释 Q·Kᵀ/√d_k 和 softmax·V 各步含义。
+- [ ] 解释为什么除以 √d_k（点积方差、softmax 饱和、梯度消失），手算 d_k=64 时的缩放因子。
+- [ ] 实现多头注意力，说明"切子空间"而非"复制"，n_heads 和 d_k 的关系。
+- [ ] 解释 Q/K/V 三个独立投影的作用（角色分离），自注意力里它们同源但投影后不同。
+- [ ] 推导 attention 的 O(n²·d) 复杂度，说明 n 大时显存爆炸的根源。
+- [ ] 区分自注意力和交叉注意力（Q/K/V 来源），各举一个适用场景。
+
+## 小结
+
+- attention = softmax(Q·Kᵀ/√d_k)·V；Q 是查询、K 是键（打分）、V 是值（聚合信息），三个独立投影分离角色。
+- 缩放 √d_k 防止点积过大导致 softmax 饱和、梯度消失。
+- 多头注意力把 d_model 切成 n 个子空间并行算 attention、拼回，总计算量不变但能学多种关注模式。
+- 自注意力 Q/K/V 同源（同序列不同投影）；交叉注意力 Q 来自另一序列（翻译等 seq2seq）。
+- 复杂度 O(n²·d)、显存 O(n²)，长序列爆炸，是 FlashAttention/KV cache 等优化的动机。

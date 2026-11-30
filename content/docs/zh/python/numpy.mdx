@@ -118,6 +118,8 @@ a + b                             # 广播成 (100,32)+(100,1)? 不是！
 
 `b` shape `(100,)` 不会按你想要的"列向量"广播，得显式加一维 `b[:, None]` 或 `b.reshape(-1,1)`。广播出错 NumPy 通常不报错——养成"算完先看 `result.shape` 对不对"的习惯。
 
+<BroadcastVisualizer />
+
 ## 向量化与 axis 聚合
 
 向量化是"别写 for"。axis 是聚合时"沿哪个维度消掉"：
@@ -132,6 +134,8 @@ a.sum(axis=0, keepdims=True)      # shape (1,32)：消掉但保留维度，便�
 ```
 
 `axis` 是"沿这一维折叠"——`axis=0` 塌掉第 0 维。`keepdims=True` 保留那维为 1，结果还能和原数组广播，归一化常用：`(a - a.mean(axis=0, keepdims=True)) / a.std(axis=0, keepdims=True)`。
+
+<AxisAggregation />
 
 ## 常见误区
 

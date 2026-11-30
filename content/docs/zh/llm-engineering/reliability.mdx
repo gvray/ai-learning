@@ -3,4 +3,166 @@ title: 生产可靠性
 description: 超时、重试、限流、并发控制、降级与错误处理
 ---
 
-# 生产可靠性
+LLM API 不是普通 API——它延迟高（几秒到几十秒）、可能不稳定（限流、超时、模型抽风）、输出不确定。生产应用必须像对待任何外部依赖一样，对 LLM 调用做超时、重试、限流、降级。本篇讲清这些可靠性工程实践。
+
+## 超时：别无限等
+
+LLM 调用慢（长输出几十秒），但"慢"有上限。无限等会拖垮服务、占用连接。设合理超时：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="sk-...", timeout=30.0)   # 默认超时 30 秒
+
+# 或单次调用指定
+response = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[...],
+    timeout=30.0,
+)
+```
+
+超时选择：
+
+- **简单任务**（分类、短答）→ 10-15 秒。
+- **长生成**（写作、代码）→ 60-120 秒。
+- **流式** → 首 token 超时短（5-10 秒，prefill 完就该吐字），总时长可放宽。
+
+超时触发后抛 `TimeoutError`，要 catch 并处理（重试或降级）。
+
+## 重试：应对瞬时故障
+
+LLM API 常见瞬时错误：429 限流、500 服务器错、网络抖动。重试能解决大多数：
+
+```python
+import time
+from openai import APIError, RateLimitError, APIConnectionError
+
+def call_with_retry(messages, max_retries=3):
+    for attempt in range(max_retries):
+        try:
+            return client.chat.completions.create(model="gpt-4o-mini", messages=messages)
+        except (RateLimitError, APIConnectionError, APIError) as e:
+            if attempt == max_retries - 1:
+                raise
+            wait = 2 ** attempt + 1   # 指数退避：2s, 4s, 8s
+            time.sleep(wait)
+```
+
+**重试要点**：
+
+- **指数退避** → 每次等更久（2s→4s→8s），避免雪崩式重试压垮服务。
+- **只重试可重试错误** → 429/500/网络错重试；400 参数错、401 鉴权错重试无用，直接抛。
+- **重试上限** → 通常 3-5 次，无限重试会拖垮服务。
+- **幂等性** → LLM 调用本身幂等（重试不产生副作用），但工具调用要小心（重试可能重复执行工具）。
+
+## 限流：防被供应商 ban
+
+供应商有 RPM（每分钟请求数）和 TPM（每分钟 token 数）限制。超了被 429。客户端要自己加速率限制：
+
+```python
+import asyncio
+from asyncio import Semaphore
+
+async def batch_call(prompts, rpm=60):
+    sem = Semaphore(rpm)   # 同时最多 rpm 个请求/分钟
+
+    async def call_one(p):
+        async with sem:
+            return await client.chat.completions.create(
+                model="gpt-4o-mini", messages=[{"role":"user","content":p}]
+            )
+
+    return await asyncio.gather(*[call_one(p) for p in prompts])
+```
+
+更精细的限流用令牌桶（控制速率而非并发数）。生产中还要处理 429 的 `Retry-After` 头——供应商告诉你多久后重试，按它等。
+
+## 并发控制
+
+批量处理（如对 1000 条数据跑 LLM）要并发但不能无脑全发：
+
+- **并发数限制** → 同时在途请求数有上限（如 10-50），防超 RPM、防耗尽连接池。
+- **分批 + 限流** → 大批量分批、每批受速率限制。
+- **断点续跑** → 长批量任务要支持中断续跑（记录已处理项），否则失败重来浪费。
+
+```python
+async def process_batch(items, concurrency=10):
+    sem = Semaphore(concurrency)
+    async def one(item):
+        async with sem:
+            try:
+                return await call_llm(item)
+            except Exception as e:
+                return {"error": str(e), "item": item}   # 不让单条失败拖垮全批
+    return await asyncio.gather(*[one(i) for i in items])
+```
+
+## 降级：LLM 挂了也要服务
+
+LLM 是外部依赖，会挂、会限流、会超时。核心业务不能完全依赖它可用——要有降级方案：
+
+- **模型降级** → 大模型挂了降级用小模型（或不同供应商）。
+- **缓存降级** → 相同/相似查询命中缓存，直接返回不调 LLM。
+- **规则降级** → LLM 不可用时用规则/模板兜底（虽不如 LLM 灵活但能用）。
+- **优雅失败** → 明确告诉用户"服务繁忙稍后重试"，别让界面卡死或报晦涩错误。
+
+```python
+def safe_chat(prompt):
+    try:
+        return call_llm(prompt, model="gpt-4o", timeout=30)
+    except Exception:
+        try:
+            return call_llm(prompt, model="gpt-4o-mini", timeout=15)   # 降级小模型
+        except Exception:
+            return cached_or_fallback(prompt)   # 缓存或规则兜底
+```
+
+降级是"保下限"——体验降一点但服务不断。
+
+## 输出校验与自愈
+
+LLM 输出不确定，可能格式错、内容离谱。要校验并自愈：
+
+- **结构校验** → [结构化输出篇](/docs/llm-engineering/structured-output)的 schema 校验 + 重试。
+- **内容校验** → 检查输出是否含必要信息、是否在合理范围（如年龄不能是 999）。
+- **自愈重试** → 校验失败带错误反馈重试。
+- **安全过滤** → 检查输出是否含有害内容、是否泄露敏感信息。
+
+## 可观测性
+
+生产必须能观测 LLM 调用状况：
+
+- **日志** → 每次调用记 prompt 摘要、模型、延迟、token 用量、成功/失败。
+- **指标** → QPS、延迟分布（p50/p95/p99）、错误率、token 成本。
+- **追踪** → 一次用户请求触发几次 LLM 调用、各耗多久（trace）。
+- **告警** → 错误率/延迟突增告警。
+
+[Inference 部署篇](/docs/inference-deployment/observability)详讲可观测性，这里强调：LLM 调用是黑盒，不观测出问题只能瞎猜。
+
+## 常见误区
+
+- **不设超时** → LLM 慢或卡住时连接被占满、服务拖垮；按任务设合理超时。
+- **重试不做退避** → 雪崩式重试压垮供应商、被 ban；指数退避。
+- **重试不可重试的错误** → 400/401 重试无用还浪费时间；只重试瞬时错。
+- **不客户端限流** → 突发并发超 RPM 被 429；用 Semaphore/令牌桶控速。
+- **无降级方案** → LLM 挂了核心业务也挂；模型降级/缓存/规则兜底。
+- **不校验输出** → LLM 偶发格式错/离谱输出直接喂下游；要校验+自愈。
+- **不记日志指标** → 出问题只能瞎猜；记延迟/错误/token 成本，设告警。
+
+## 实践验收
+
+- [ ] 给 LLM 调用设合理超时（简单任务/长生成分别），说明超时选择依据。
+- [ ] 实现指数退避重试，区分可重试（429/500/网络）和不可重试（400/401）错误。
+- [ ] 用 Semaphore 实现客户端限流，处理 429 的 Retry-After。
+- [ ] 实现模型降级 + 缓存兜底，说明 LLM 挂了如何保服务下限。
+- [ ] 实现批量并发处理（并发限制 + 单条失败不拖垮全批 + 断点续跑）。
+- [ ] 设计 LLM 调用的日志/指标/告警方案，说明为什么 LLM 黑盒必须观测。
+
+## 小结
+
+- LLM API 延迟高、不稳定、输出不确定，必须做可靠性工程：超时、重试、限流、降级、校验、观测。
+- 超时按任务设（简单 10-15s、长生成 60-120s）；重试用指数退避、只重试瞬时错、设上限。
+- 客户端限流防 429（Semaphore/令牌桶、按 Retry-After 等）；并发控制 + 单条失败隔离 + 断点续跑。
+- 降级保下限：大模型挂降小模型、缓存命中、规则兜底、优雅失败提示。
+- 输出校验+自愈（结构/内容/安全）；可观测性必做（日志延迟错误token成本+告警），LLM 是黑盒不观测只能瞎猜。

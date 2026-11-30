@@ -3,4 +3,122 @@ title: 推理优化
 description: vLLM、PagedAttention、吞吐量、首 Token 延迟与生成速度
 ---
 
-# 推理优化
+[serving 篇](/docs/inference-deployment/serving)讲了推理的基础概念。生产服务要把这些概念用到极致——高吞吐、低延迟。vLLM 是当前最流行的开源推理引擎，PagedAttention 是它的核心创新。本篇讲清 vLLM、PagedAttention 和延迟优化。
+
+## 为什么需要专用推理引擎
+
+直接用 `transformers` 的 `model.generate` 做服务，问题多：
+
+- **吞吐量低** → 没有有效 batching，GPU 利用率 30-40%。
+- **显存碎片** → KV Cache 分配/释放碎片化，浪费显存。
+- **不支持并发** → 一次只能处理一个请求或静态 batch。
+- **无 API** → 要自己包 HTTP 服务、流式、并发控制。
+
+专用推理引擎（vLLM、TGI、SGLang）解决这些——高吞吐、低延迟、OpenAI 兼容 API。vLLM 是其中最流行。
+
+## vLLM
+
+vLLM 是高吞吐 GPU 推理引擎，核心特性：
+
+- **OpenAI 兼容 API** → 直接替换 OpenAI 客户端，迁移成本低。
+- **Continuous Batching** → [serving 篇](/docs/inference-deployment/serving)讲的动态批处理，高 GPU 利用率。
+- **PagedAttention** → 核心创新，高效管理 KV Cache（下节）。
+- **张量并行** → 大模型分到多 GPU 推理。
+- **量化支持** → 支持 AWQ/GPTQ/INT8 等量化。
+
+```bash
+# 启动 vLLM 服务（OpenAI 兼容）
+python -m vllm.entrypoints.openai.api_server \
+    --model Qwen/Qwen2.5-7B-Instruct \
+    --tensor-parallel-size 1   # 多卡改这里
+```
+
+```python
+# 当作 OpenAI API 用
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="dummy")
+resp = client.chat.completions.create(model="Qwen/Qwen2.5-7B-Instruct", messages=[...])
+```
+
+## PagedAttention
+
+vLLM 的核心创新，解决 KV Cache 显存管理问题。
+
+**传统 KV Cache 的问题** → 每个请求预分配一段连续显存（按最大长度）。问题：
+
+- **碎片化** → 请求实际长度小于预分配，浪费；分配/释放产生碎片。
+- **无法共享** → 同一 prompt 前缀的多个请求（如系统指令相同）各自存一份 KV，重复。
+
+**PagedAttention 的思路** → 借鉴操作系统的虚拟内存分页：
+
+- KV Cache 分成固定大小的**块（block）**，按需分配，像内存页。
+- 请求的 KV 不必连续——用块表映射逻辑块到物理块。
+- **前缀共享** → 相同前缀的请求共享同一组 KV 块（如相同系统指令的 KV 只算一次）。
+
+效果：显存利用率从 20-40% 提到 80%+，能服务更多并发请求；前缀共享省重复计算。
+
+## 吞吐量优化
+
+生产服务首要是吞吐量（QPS）。优化手段：
+
+**① Continuous Batching** → 动态组批，GPU 持续有活干（vLLM 默认）。
+
+**② 张量并行** → 大模型分到多 GPU，每卡算一部分。适合 70B 等单卡装不下的模型。
+
+**③ 量化** → INT8/INT4 减显存、提速度（[量化篇](/docs/inference-deployment/quantization)），增并发。
+
+**④ 前缀缓存** → 相同前缀的请求共享 KV（PagedAttention 支持），系统指令固定的场景大省计算。
+
+**⑤ 调 batch size** → 大 batch 吞吐高但延迟也高；按场景调（[serving 篇](/docs/inference-deployment/serving)的权衡）。
+
+## 首 Token 延迟（TTFT）优化
+
+TTFT 由 Prefill 阶段决定，用户感知强（等第一字）。优化：
+
+- **减 prompt 长度** → 精选上下文（[上下文工程](/docs/llm-engineering/context-engineering)），Prefill 快。
+- **前缀缓存** → 相同前缀的 KV 缓存复用，Prefill 跳过已算部分。
+- **Chunked Prefill** → 长 prompt 的 Prefill 分块，和 Decode 交错，避免长 Prefill 阻塞其他请求。
+- **用小模型** → 小模型 Prefill 快（[成本篇](/docs/llm-engineering/cost-latency)）。
+
+## 生成速度优化
+
+生成速度（tokens/s）由 Decode 阶段决定，访存瓶颈。优化：
+
+- **量化** → 低位宽权重读取快（访存减）。
+- **Speculative Decoding（投机解码）** → 用小模型快速草拟几个 token，大模型一次验证多个，命中则省多次 Decode。
+- **批处理** → 多请求共享权重读取，单请求速度不变但整体吞吐高。
+- **FlashAttention** → 优化的注意力实现，减访存加速。
+
+## 其他推理引擎
+
+- **TGI（Text Generation Inference）** → Hugging Face 的推理引擎，功能全。
+- **SGLang** → 高性能，支持复杂 prompting（如结构化输出、多轮）优化。
+- **TensorRT-LLM** → NVIDIA 官方，针对 NVIDIA 卡深度优化，最快但绑定 N 卡。
+- **llama.cpp** → CPU/GPU 轻量，本地用（[本地模型篇](/docs/inference-deployment/local-models)），吞吐不如 vLLM。
+
+选择：通用生产用 vLLM（生态成熟、OpenAI 兼容）；NVIDIA 卡极致性能用 TensorRT-LLM；本地轻量用 llama.cpp。
+
+## 常见误区
+
+- **用 transformers 做生产服务** → 吞吐低、无并发；用 vLLM 等专用引擎。
+- **忽视 PagedAttention** → 它是 vLLM 高吞吐核心（分页 KV + 前缀共享）；理解它才懂为何 vLLM 快。
+- **只优化生成速度忽视 TTFT** → TTFT 用户感知强；长 prompt 的 Prefill 要单独优化（前缀缓存/Chunked Prefill）。
+- **不量化不上张量并行跑大模型** → 单卡装不下或显存浪费；按模型大小选量化/并行。
+- **忽视前缀缓存** → 系统指令固定的场景不共享 KV 重复算；开前缀缓存大省。
+- **只看吞吐不看延迟分布** → 高吞吐但 p99 延迟差体验差；看 p95/p99。
+
+## 实践验收
+
+- [ ] 启动一个 vLLM 服务（OpenAI 兼容），用 OpenAI 客户端调用，对比 transformers 的吞吐。
+- [ ] 解释 PagedAttention 的原理（分页 KV + 前缀共享），说明它为何提升显存利用率和吞吐。
+- [ ] 测量 TTFT 和生成速度，用前缀缓存/减 prompt 优化 TTFT。
+- [ ] 对比不同 batch size 的吞吐和延迟，找到实时场景和离线场景的平衡点。
+- [ ] 给通用生产、NVIDIA 极致性能、本地轻量三个场景分别选推理引擎。
+
+## 小结
+
+- 专用推理引擎（vLLM/TGI/SGLang/TensorRT-LLM）解决 transformers 吞吐低/显存碎片/无并发问题；vLLM 最流行。
+- PagedAttention 借鉴 OS 分页：KV Cache 分块按需分配（减碎片）、相同前缀共享（省重复计算），显存利用率 20-40%→80%+。
+- 吞吐优化：Continuous Batching + 张量并行 + 量化 + 前缀缓存 + 调 batch size。
+- TTFT 优化（Prefill）：减 prompt + 前缀缓存 + Chunked Prefill + 小模型；生成速度（Decode）：量化 + Speculative Decoding + FlashAttention。
+- 选型：通用生产 vLLM、NVIDIA 极致 TensorRT-LLM、本地轻量 llama.cpp。

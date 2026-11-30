@@ -3,4 +3,179 @@ title: 工具调用
 description: Function Calling、工具执行、并行调用与调用循环
 ---
 
-# 工具调用
+LLM 本身只能生成文本，不能查数据库、调 API、执行代码。工具调用（Function Calling）让模型能"使用工具"——模型决定调什么工具、传什么参数，应用执行工具把结果返回模型，模型再基于结果继续推理。这是从"聊天机器人"到"能做事的 agent"的关键一步。
+
+## 工具调用的流程
+
+一次工具调用的标准流程：
+
+1. **应用声明工具** → 告诉模型有哪些工具可用、各自参数 schema。
+2. **模型决定调用** → 模型根据用户请求，输出"我要调工具 X，参数 \{...\}"（而非直接回答）。
+3. **应用执行工具** → 应用解析模型要调的工具，实际执行（查 DB、调 API），拿到结果。
+4. **结果回传模型** → 把工具结果作为 `tool` 消息加回对话。
+5. **模型继续** → 模型基于结果生成最终回答，或决定再调别的工具。
+
+```
+用户: "北京今天天气怎么样？"
+模型: 调用 get_weather(city="北京")      ← 模型不直接答，要调工具
+应用: 执行 get_weather → "晴，25℃"
+模型: "北京今天晴天，气温 25℃。"         ← 基于工具结果回答
+```
+
+模型本身不执行工具——它只生成"调用意图"，执行在应用侧。这个边界很重要：模型决定"做什么"，应用决定"怎么做"（含权限、安全检查）。
+
+<ToolCallingFlow />
+
+## 声明工具与调用
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="sk-...")
+
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "查询某城市当前天气",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "city": {"type": "string", "description": "城市名"},
+            },
+            "required": ["city"],
+        },
+    },
+}]
+
+response = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "北京今天天气怎么样？"}],
+    tools=tools,
+)
+
+# 模型返回工具调用意图
+tool_call = response.choices[0].message.tool_calls[0]
+# tool_call.function.name == "get_weather"
+# tool_call.function.arguments == '{"city": "北京"}'
+```
+
+**关键点**：
+- **description 要清晰** → 模型靠它判断何时用这个工具；描述不清模型不会调或乱调。
+- **parameters 用 JSON Schema** → 和[结构化输出篇](/docs/llm-engineering/structured-output)一样，约束解码保证参数合法。
+- **模型可能不调工具** → 如果问题不需要工具，模型直接回答（tool_calls 为空）。
+
+## 执行工具与回传
+
+```python
+import json
+
+def get_weather(city: str) -> str:
+    # 实际实现：调天气 API
+    return f"晴，25℃" if city == "北京" else "未知"
+
+# 应用侧执行
+args = json.loads(tool_call.function.arguments)
+result = get_weather(**args)
+
+# 把结果作为 tool 消息加回对话
+messages = [
+    {"role": "user", "content": "北京今天天气怎么样？"},
+    response.choices[0].message,   # 模型的工具调用意图（assistant）
+    {"role": "tool", "tool_call_id": tool_call.id, "content": result},
+]
+
+# 第二轮：模型基于工具结果回答
+final = client.chat.completions.create(model="gpt-4o-mini", messages=messages)
+print(final.choices[0].message.content)   # "北京今天晴天，气温 25℃。"
+```
+
+注意要带上 `tool_call_id`——模型用它关联"哪个调用对应哪个结果"。
+
+## 调用循环：多步工具
+
+复杂任务要多次工具调用（如"查北京天气，再查上海天气，对比"）。用循环让模型反复调工具直到给出最终回答：
+
+```python
+def run_agent(messages, tools, max_steps=10):
+    for _ in range(max_steps):
+        resp = client.chat.completions.create(model="gpt-4o-mini", messages=messages, tools=tools)
+        msg = resp.choices[0].message
+        messages.append(msg)
+        if not msg.tool_calls:
+            return msg.content   # 模型给出最终回答，结束
+        # 执行所有工具调用（可能多个并行）
+        for tc in msg.tool_calls:
+            result = dispatch_tool(tc.function.name, json.loads(tc.function.arguments))
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+    return "达到最大步数限制"
+```
+
+这就是 agent 循环的雏形（[Agent 篇](/docs/agent-mcp/agent-loop)详讲）。关键设计：
+
+- **终止条件** → 模型不调工具（给最终答）或达 max_steps（防死循环）。
+- **max_steps** → 防止模型陷入无限调工具；通常 5-20。
+- **每步带完整历史** → 模型要知道前面调了什么、结果是什么，才能决定下一步。
+
+## 并行工具调用
+
+现代模型支持一次返回多个工具调用（如同时查北京和上海天气）。应用并行执行后一起回传：
+
+```python
+msg = resp.choices[0].message
+if msg.tool_calls:   # 可能多个
+    results = []
+    for tc in msg.tool_calls:
+        r = dispatch_tool(tc.function.name, json.loads(tc.function.arguments))
+        results.append({"role": "tool", "tool_call_id": tc.id, "content": r})
+    messages.extend([msg, *results])   # 一起加回
+```
+
+并行调用减少往返轮次、加速复杂任务。注意：所有并行调用的结果都要回传，缺一个模型会困惑。
+
+## 工具设计的要点
+
+- **单一职责** → 每个工具做一件事；复杂操作拆成多个小工具，模型组合调用。
+- **description 写清何时用** → "查询天气"不如"查询指定城市的当前天气，用于回答天气相关问题"。
+- **参数最小化** → 只声明必要参数，可选参数加默认；参数越多模型越容易填错。
+- **返回结构化文本** → 工具结果给模型读，用简洁结构化文本（如"晴,25℃"），别返回巨型原始 JSON。
+- **错误也是结果** → 工具失败返回"查询失败：原因"，让模型据此调整；别抛异常中断。
+
+## 安全：工具是模型的"手"
+
+工具调用让模型能影响真实世界（发邮件、改数据库），安全至关重要：
+
+- **权限分级** → 只读工具放宽、写操作要确认。
+- **人工审批** → 高危操作（删除、支付）模型提议、人工确认后才执行。
+- **参数校验** → 应用侧再校验模型给的参数，别盲信。
+- **沙箱** → 执行代码工具要沙箱隔离，防注入。
+- **审计日志** → 记录每次工具调用（谁、何时、什么参数、什么结果）。
+
+[提示注入篇](/docs/llm-engineering/prompt-injection)会详讲工具调用的安全风险——恶意输入可能诱导模型调危险工具。
+
+## 常见误区
+
+- **模型执行工具** → 模型只生成调用意图，执行在应用侧；混淆会导致安全失控。
+- **description 不清** → 模型靠 description 决定何时调；描述不清模型不调或乱调。
+- **工具太大太复杂** → 一个工具做太多事、参数太多模型易出错；拆小、单一职责。
+- **不设 max_steps** → 模型可能无限调工具死循环；必须有终止条件。
+- **不回传 tool_call_id** → 模型无法关联调用和结果，多工具时混乱。
+- **工具失败抛异常** → 中断 agent 循环；应返回错误文本让模型处理。
+- **忽视工具安全** → 工具能影响真实世界；权限分级、人工审批、参数校验、审计缺一不可。
+
+## 实践验收
+
+- [ ] 声明一个 get_weather 工具（含 schema），让模型调用并基于结果回答，说清五步流程。
+- [ ] 实现工具执行 + 结果回传（带 tool_call_id），验证模型能基于结果生成最终回答。
+- [ ] 实现调用循环（max_steps + 终止条件），处理需要多步工具的任务。
+- [ ] 测试并行工具调用（一次返回多个调用），说明并行如何加速。
+- [ ] 设计一组单一职责的小工具，说明工具设计原则（description、参数最小、结构化返回）。
+- [ ] 列举工具调用的安全风险，说明权限分级、人工审批、参数校验、审计各自的作用。
+
+## 小结
+
+- 工具调用五步：声明工具 → 模型决定调用（生成意图）→ 应用执行 → 结果回传 → 模型继续。
+- 模型只生成调用意图、不执行工具；执行在应用侧（含权限、安全、校验）。
+- description 要清晰（模型靠它决定何时调）、参数最小化、返回结构化文本、失败返回错误文本。
+- 调用循环支持多步工具，要设 max_steps 防死循环；现代模型支持并行调用减少往返。
+- 工具是模型影响真实世界的"手"，安全必做：权限分级、人工审批高危操作、参数校验、沙箱、审计。

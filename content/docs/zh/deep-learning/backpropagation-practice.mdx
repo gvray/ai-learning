@@ -1,6 +1,186 @@
 ---
-title: 反向传播实战
-description: NumPy 手写反向传播、数值梯度检验
+title: 反向传播（实践）
+description: 手写两层网络、梯度检查与调试
 ---
 
-# 反向传播实战
+[基础篇](/docs/deep-learning/backpropagation-basics)和[进阶篇](/docs/deep-learning/backpropagation-deep)讲清了原理和矩阵形式。本篇落到代码：从零手写一个两层网络的完整训练循环，用梯度检查验证实现，再讲"网络不学"时怎么定位。用框架（[PyTorch 篇](/docs/deep-learning/pytorch)）时这些细节被封装，但理解手写版能让你看懂框架报错、知道 `backward()` 在算什么。
+
+## 目标问题：分类二维点
+
+造一个二维三分类的玩具数据，让两层 MLP 学它。数据简单到能可视化、又能验证非线性能力（单层线性分类器分不开）。
+
+```python
+import numpy as np
+
+def make_spiral(n_per_class=100, classes=3):
+    X, y = [], []
+    for k in range(classes):
+        r = np.linspace(0.0, 1, n_per_class)
+        t = np.linspace(k*4, (k+1)*4, n_per_class) + np.random.randn(n_per_class)*0.2
+        X.append(np.c_[r*np.sin(t), r*np.cos(t)])
+        y += [k]*n_per_class
+    return np.concatenate(X).T, np.array(y)   # X: (2, N)
+
+X, y = make_spiral()    # X (2,300), y (300,)
+N = X.shape[1]
+```
+
+螺旋数据是经典非线性可分问题——单条直线切不开，必须靠隐藏层组合。
+
+## 网络定义与前向
+
+结构：2 → 64 → 64 → 3，隐藏层 ReLU，输出 softmax。
+
+```python
+def init_params(d_in, h1, h2, n_classes):
+    # He 初始化（ReLU 适用）：std = sqrt(2/fan_in)
+    W1 = np.random.randn(h1, d_in) * np.sqrt(2.0/d_in)
+    b1 = np.zeros(h1)
+    W2 = np.random.randn(h2, h1) * np.sqrt(2.0/h1)
+    b2 = np.zeros(h2)
+    W3 = np.random.randn(n_classes, h2) * np.sqrt(2.0/h2)
+    b3 = np.zeros(n_classes)
+    return {"W1":W1,"b1":b1,"W2":W2,"b2":b2,"W3":W3,"b3":b3}
+
+P = init_params(2, 64, 64, 3)
+
+def forward(P, X):
+    Z1 = P["W1"] @ X + P["b1"][:,None]    # (64, N)
+    A1 = np.maximum(0, Z1)                # ReLU
+    Z2 = P["W2"] @ A1 + P["b2"][:,None]   # (64, N)
+    A2 = np.maximum(0, Z2)                # ReLU
+    Z3 = P["W3"] @ A2 + P["b3"][:,None]   # (3, N)
+    # softmax（数值稳定）
+    Z3s = Z3 - Z3.max(axis=0, keepdims=True)
+    exp = np.exp(Z3s)
+    probs = exp / exp.sum(axis=0, keepdims=True)
+    cache = {"X":X,"Z1":Z1,"A1":A1,"Z2":Z2,"A2":A2,"probs":probs}
+    return probs, cache
+```
+
+**前向必须缓存中间值**（Z1/A1/Z2/A2/probs），反向要用。漏存是手写反向最常见的 bug。
+
+## 损失：交叉熵
+
+分类用交叉熵 `L = -(1/N)Σ log(probs[y_i, i])`。
+
+```python
+def cross_entropy(probs, y):
+    N = probs.shape[1]
+    return -np.mean(np.log(probs[y, np.arange(N)] + 1e-12))
+```
+
+## 反向传播
+
+softmax + 交叉熵合并梯度 = `probs - onehot(y)`，形状 (3, N)。
+
+```python
+def backward(P, cache, y):
+    N = y.shape[0]
+    probs = cache["probs"]
+    dZ3 = probs.copy()
+    dZ3[y, np.arange(N)] -= 1            # (3, N) softmax+CE 合并梯度
+    dZ3 /= N                              # 损失是均值，梯度除 N
+
+    dW3 = dZ3 @ cache["A2"].T             # (3, 64)
+    db3 = dZ3.sum(axis=1)                 # (3,)
+    dA2 = P["W3"].T @ dZ3                 # (64, N)
+    dZ2 = dA2 * (cache["Z2"] > 0)         # ReLU 梯度
+    dW2 = dZ2 @ cache["A1"].T             # (64, 64)
+    db2 = dZ2.sum(axis=1)                 # (64,)
+    dA1 = P["W2"].T @ dZ2                 # (64, N)
+    dZ1 = dA1 * (cache["Z1"] > 0)         # ReLU 梯度
+    dW1 = dZ1 @ cache["X"].T              # (64, 2)
+    db1 = dZ1.sum(axis=1)                 # (64,)
+    return {"W1":dW1,"b1":db1,"W2":dW2,"b2":db2,"W3":dW3,"b3":db3}
+```
+
+对照[进阶篇](/docs/deep-learning/backpropagation-deep)的公式：每层 dW = dZ·A_prevᵀ、db = Σ_batch dZ、dA_prev = Wᵀ·dZ、ReLU 处 dZ = dA⊙(z>0)。形状一步步对得上。
+
+## 梯度检查：验证反向正确
+
+手写反向必查。对每个参数数值差分，对比解析梯度：
+
+```python
+def grad_check(P, X, y, eps=1e-5):
+    grads = backward(P, forward(P, X)[1], y)
+    max_err = 0
+    for k in P:
+        it = np.nditer(P[k], flags=["multi_index"])
+        while not it.finished:
+            idx = it.multi_index
+            old = P[k][idx]
+            P[k][idx] = old + eps
+            fp = cross_entropy(forward(P, X)[0], y)
+            P[k][idx] = old - eps
+            fm = cross_entropy(forward(P, X)[0], y)
+            P[k][idx] = old
+            num = (fp - fm) / (2*eps)
+            ana = grads[k][idx]
+            err = abs(num - ana) / (abs(num) + abs(ana) + 1e-12)
+            max_err = max(max_err, err)
+            it.iternext()
+    return max_err
+
+print("max rel err:", grad_check(P, X[:, :20], y[:20]))   # 用小子集，应 < 1e-6
+```
+
+**注意点**：用双精度（`np.float64`，默认就是）、eps 取 1e-5、避开 ReLU 不可导点（z 恰为 0）、用小数据子集（全量太慢）。误差 &lt; 1e-6 算对，&gt; 1e-3 一定有 bug。
+
+## 训练循环
+
+梯度检查通过后，套梯度下降训练：
+
+```python
+lr = 0.5
+for epoch in range(1000):
+    probs, cache = forward(P, X)
+    L = cross_entropy(probs, y)
+    grads = backward(P, cache, y)
+    for k in P: P[k] -= lr * grads[k]      # 全量梯度下降
+    if epoch % 100 == 0:
+        acc = (probs.argmax(0) == y).mean()
+        print(f"epoch {epoch}: loss={L:.4f} acc={acc:.3f}")
+```
+
+损失应稳定下降、准确率升到 0.95+。若不降，按下面排查。
+
+## "网络不学"的排查清单
+
+损失不降或震荡，逐项查：
+
+1. **梯度检查是否通过** → 不过说明反向写错，先修反向。
+2. **学习率** → 太大震荡/发散、太小不降。试 1e-3 到 1.0 区间。
+3. **初始化** → 全 0 让所有神经元对称（算同样值、同样梯度=只有一个神经元）；用 He/Xavier 随机初始化。
+4. **梯度是否为 0** → 打印各层梯度范数，全 0 说明 ReLU 全死或链路断。
+5. **数据归一化** → 输入量纲差大时收敛极慢；标准化输入。
+6. **损失定义错** → softmax+CE 是否合并正确、是否忘了 /N。
+7. **形状错** → 逐层打印形状，梯度形状必须等于参数形状。
+
+90% 的"不学"问题在前三项。
+
+## 常见误区
+
+- **前向不缓存中间值** → 反向拿不到 Z/A，无法算激活导数和 dW。必须缓存。
+- **梯度检查用单精度或 eps 过大** → 数值误差掩盖真实 bug；用 float64、eps=1e-5。
+- **初始化全 0 或太大/太小** → 全 0 对称性不破、太大梯度爆炸、太小信号消失；ReLU 用 He（sqrt(2/fan_in)）。
+- **学习率不调** → 默认 lr 可能不适合你的数据规模；从大往小试，看损失曲线选。
+- **不打印梯度统计** → "不学"时盲目调参不如先查各层梯度范数，定位是哪层断了。
+- **softmax 和 CE 分开手算** → 单独 softmax 梯度复杂易错；合并成 probs-onehot 简单且数值稳。
+
+## 实践验收
+
+- [ ] 从零手写一个 2→64→64→3 的两层 MLP 前向+反向+训练循环，在螺旋数据上训到 95%+ 准确率。
+- [ ] 实现梯度检查，确认解析梯度与数值差分相对误差 &lt; 1e-6。
+- [ ] 解释 He 初始化为什么是 sqrt(2/fan_in)、为什么全 0 初始化会让网络等价于单神经元。
+- [ ] 故意把学习率调大/调小，观察损失曲线的震荡/停滞现象。
+- [ ] 训练中打印各层梯度范数，解释如何用梯度统计定位"哪层断了/死了"。
+- [ ] 把手写版对照 [PyTorch 篇](/docs/deep-learning/pytorch)的等价实现，说明框架封装了哪些步骤。
+
+## 小结
+
+- 手写训练 = 前向(缓存中间值) → 损失 → 反向(链式法则逐层求梯度) → 梯度下降更新。
+- softmax+交叉熵合并梯度 = (probs - onehot(y))/N，形状 (类别数, N)，避免单独算 softmax 雅可比。
+- 梯度检查是验证手写反向的金标准：float64、eps=1e-5、避开不可导点、相对误差 &lt; 1e-6。
+- ReLU 用 He 初始化（sqrt(2/fan_in)），全 0 初始化会因对称性让网络退化。
+- "网络不学"按梯度检查→学习率→初始化→梯度统计→数据归一化顺序排查，90% 问题在前三项。

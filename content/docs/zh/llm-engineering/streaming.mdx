@@ -3,4 +3,181 @@ title: 流式响应
 description: SSE、增量解析、取消请求与流式 UI
 ---
 
-# 流式响应
+默认 API 调用等模型生成完才返回整段——长输出要等十几秒，用户体验差。流式响应让 token 边生成边返回，首字快、进度可见、可中途取消。本篇讲清 SSE 流式协议、增量解析、取消和 UI 处理。
+
+## 为什么需要流式
+
+非流式：用户提问 → 等 15 秒 → 突然蹦出整段回答。感知延迟高、不可取消、像卡死。
+
+流式：用户提问 → 0.5 秒首字 → 文字逐字流出 → 用户可随时停止。首 token 延迟（TTFT）低、进度可见、可控。对长输出（写作、代码、报告）体验提升巨大。
+
+对应[推理篇](/docs/transformers-llm/inference)的 prefill/decode：prefill 完成就吐第一个 token（TTFT）、decode 边生成边吐。
+
+## SSE：流式传输协议
+
+主流 LLM API 用 Server-Sent Events（SSE）做流式——HTTP 长连接，服务器逐条推送 `data:` 事件，以 `[DONE]` 结束。
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="sk-...")
+
+stream = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "讲个 100 字的故事"}],
+    stream=True,          # 开启流式
+)
+
+full_text = ""
+for chunk in stream:
+    delta = chunk.choices[0].delta.content
+    if delta:
+        full_text += delta
+        print(delta, end="", flush=True)   # 增量打印
+```
+
+每个 chunk 包含一小段增量（delta），拼接起来是完整回答。注意 delta 可能为 None（如首个 chunk 只有 role、末尾 chunk 只有 finish_reason）——要判空。
+
+## 增量解析的挑战
+
+流式输出是一串增量片段，不是一次性拿到完整结构。这对**结构化输出**是难题：JSON 边生成边到，没结束前不完整、无法直接 parse。
+
+两种应对：
+
+- **累积到完整再 parse** → 简单但失去流式优势（要等全部到位）。
+- **增量 parser** → 用能处理不完整 JSON 的 parser（如 `partial-json-parser`），边到边解析已确定的部分。复杂但保持流式。
+
+```python
+# 简单做法：累积到结束再处理
+full = ""
+for chunk in stream:
+    delta = chunk.choices[0].delta.content
+    if delta:
+        full += delta
+# 流结束后一次性解析
+import json
+result = json.loads(full)
+```
+
+[结构化输出篇](/docs/llm-engineering/structured-output)会详讲流式 + 结构化的权衡。
+
+## 前端流式 UI
+
+前端用 fetch + ReadableStream 或 EventSource 接收 SSE：
+
+```javascript
+async function streamChat(prompt, onDelta) {
+  const resp = await fetch("/api/chat", {
+    method: "POST",
+    body: JSON.stringify({ prompt }),
+  });
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    // 按 SSE 协议切行解析
+    const lines = buffer.split("\n");
+    buffer = lines.pop();   // 最后一行可能不完整，留到下次
+    for (const line of lines) {
+      if (line.startsWith("data: ")) {
+        const data = line.slice(6);
+        if (data === "[DONE]") return;
+        const chunk = JSON.parse(data);
+        const delta = chunk.choices[0]?.delta?.content;
+        if (delta) onDelta(delta);
+      }
+    }
+  }
+}
+
+// 用法：增量更新 UI
+let text = "";
+await streamChat(prompt, (delta) => {
+  text += delta;
+  document.getElementById("output").textContent = text;
+});
+```
+
+关键细节：
+
+- **buffer 处理** → 网络包边界和 SSE 行边界不对齐，要缓冲不完整的行。
+- **增量渲染** → 用 `text += delta` 更新，别每帧重建整个 DOM。
+- **打字机效果** → 可选，按 delta 速率节流渲染，视觉更自然。
+
+## 取消请求
+
+流式让"中途取消"成为可能——用户不想看了，断开连接即可。后端用 AbortController（前端）/ 请求取消（后端）实现：
+
+```javascript
+const controller = new AbortController();
+streamChat(prompt, onDelta, controller.signal);
+// 用户点"停止"
+controller.abort();
+```
+
+取消后模型不再继续生成（省 token 和钱）、前端停止渲染。这对长输出的成本控制和体验都很重要。
+
+## 后端流式代理
+
+生产中前端通常不直连 LLM API，而是经后端代理（加鉴权、限流、日志）。后端要把 LLM 的 SSE 流式转发给前端：
+
+```python
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+
+app = FastAPI()
+
+@app.post("/chat")
+def chat(req: dict):
+    def generate():
+        stream = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=req["messages"],
+            stream=True,
+        )
+        for chunk in stream:
+            delta = chunk.choices[0].delta.content or ""
+            yield f"data: {json.dumps({'delta': delta})}\n\n"
+        yield "data: [DONE]\n\n"
+    return StreamingResponse(generate(), media_type="text/event-stream")
+```
+
+注意：代理层不要缓冲整个响应（要真流式转发）、加超时和错误处理、前端断开时取消上游 LLM 请求。
+
+## 流式的权衡
+
+- **首字快但总时长不变** → 流式不加速生成，只让用户早看到进度；总生成时间和非流式相当。
+- **复杂度增加** → 增量解析、buffer、取消、错误恢复都要处理。
+- **结构化输出难** → 不完整 JSON 无法直接 parse，要增量 parser 或等结束。
+- **不是所有场景都值得** → 短输出（分类、抽取）流式收益小、直接等更简单。
+
+## 常见误区
+
+- **以为流式更快** → 流式只降首 token 延迟、不改总生成时间；别期待总时长缩短。
+- **delta 不判空** → 首末 chunk 的 delta 可能为 None，直接用会报错。
+- **前端 buffer 处理错** → 网络包和 SSE 行边界不对齐，不缓冲不完整行会丢数据。
+- **代理层缓冲整个响应** → 失去流式效果（前端等全部到位才收到）；要真流式转发。
+- **取消不联动上游** → 前端断了但后端继续调 LLM，浪费 token；断开要取消上游请求。
+- **流式 + 结构化硬 parse** → 不完整 JSON 直接 json.loads 会抛异常；用增量 parser 或等结束。
+- **短输出硬上流式** → 分类/抽取本就快，流式复杂度不值得；按场景选。
+
+## 实践验收
+
+- [ ] 用 SDK 的 stream=True 实现流式调用，增量打印输出，处理 delta 为 None 的情况。
+- [ ] 在前端用 fetch + ReadableStream 接收 SSE，正确处理 buffer 和不完整行。
+- [ ] 实现"停止生成"功能（AbortController + 后端取消上游），说明取消为何省 token。
+- [ ] 实现后端流式代理（FastAPI StreamingResponse），说明为什么不缓冲整个响应。
+- [ ] 对比流式和非流式的首 token 延迟与总时长，说明流式不改总时间。
+- [ ] 解释流式 + 结构化输出的难点（不完整 JSON），说明增量 parser 的思路。
+
+## 小结
+
+- 流式让 token 边生成边返回，降首 token 延迟、进度可见、可取消；不改总生成时间。
+- SSE 是主流协议：服务器逐条推 `data:` 事件、以 `[DONE]` 结束；delta 可能为 None 要判空。
+- 前端用 fetch + ReadableStream 接收，正确缓冲不完整行、增量渲染；用 AbortController 取消。
+- 后端代理要真流式转发（不缓冲整响应）、前端断开时取消上游 LLM 请求。
+- 流式 + 结构化输出要增量 parser 或等结束；短输出场景流式收益小，按场景选。

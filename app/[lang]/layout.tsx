@@ -1,7 +1,7 @@
 import { HomeLayout } from "fumadocs-ui/layouts/home";
 import { RootProvider } from "fumadocs-ui/provider/next";
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
+import localFont from "next/font/local";
 import { i18n } from "@/lib/i18n";
 import { baseOptions } from "@/lib/layout.shared";
 import type { Locale } from "@/lib/locale";
@@ -13,8 +13,14 @@ export const metadata: Metadata = {
   icons: { icon: "/favicon.ico" },
 };
 
-const inter = Inter({
-  subsets: ["latin"],
+const inter = localFont({
+  src: [
+    { path: "../../public/fonts/inter-latin-400-normal.woff2", weight: "400", style: "normal" },
+    { path: "../../public/fonts/inter-latin-500-normal.woff2", weight: "500", style: "normal" },
+    { path: "../../public/fonts/inter-latin-600-normal.woff2", weight: "600", style: "normal" },
+    { path: "../../public/fonts/inter-latin-700-normal.woff2", weight: "700", style: "normal" },
+  ],
+  display: "swap",
 });
 
 export async function generateStaticParams() {

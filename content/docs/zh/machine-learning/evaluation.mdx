@@ -3,4 +3,166 @@ title: 模型评估与工作流
 description: Dummy Baseline、评价指标、类别不平衡与精确率/召回率/F1、交叉验证、超参数搜索、误差分析、模型保存与推理
 ---
 
-# 模型评估与工作流
+前面几篇讲了选模型、调参、防过拟合。但"模型训完了"不等于"模型能用"——你怎么知道它够好、好在哪里、坏在哪里、怎么部署。本篇是机器学习板块的收尾，把评估指标、工作流、误差分析、部署串成一条线。学会它，你才能独立交付一个 ML 任务而不只是跑通 notebook。
+
+## 先立 Dummy Baseline
+
+任何模型评估前，先立一个"最蠢的基线"——Dummy Baseline。它回答"不学任何规律，瞎猜能有多准"。你的模型必须明显超过它才有意义。
+
+```python
+from sklearn.dummy import DummyClassifier
+# 类别不平衡 90% 正样本：Dummy 全预测正类就有 90% 准确率
+dummy = DummyClassifier(strategy="most_frequent").fit(X_train, y_train)
+dummy.score(X_test, y_test)   # 0.90 —— 你的模型得明显超过这个
+```
+
+常见基线：
+- **分类**：`most_frequent`（全预测多数类）、`stratified`（按比例随机猜）。
+- **回归**：预测训练集均值。
+- **业务基线**：现有规则系统、人工经验的水平。
+
+如果你的复杂模型 92% 而 Dummy 90%，那"提升"可能只是噪声——没有真价值。**没有基线的指标是孤立的，无法判断模型是否真有用**。
+
+## 分类指标：准确率不够
+
+准确率（accuracy）是预测对的比例，看似直观但有致命缺陷：类别不平衡时它骗你。90% 正样本 10% 负样本，全预测正类准确率 90%，但模型完全没学到负类。所以分类要用更细的指标。
+
+**混淆矩阵**——二分类的基础：
+
+```
+              预测正  预测负
+真实正    TP     FN
+真实负    FP     TN
+```
+
+由此衍生：
+
+- **精确率（Precision）= TP/(TP+FP)**：预测为正的里，真正是正的比例。"报警的里有多少真问题"。
+- **召回率（Recall）= TP/(TP+FN)**：真实正样本里被找出来的比例。"真问题有多少被报出来"。
+- **F1 = 2·P·R/(P+R)**：精确率召回率的调和平均，平衡两者。
+
+```python
+from sklearn.metrics import classification_report, confusion_matrix
+print(classification_report(y_test, y_pred))   # 各类的 P/R/F1
+```
+
+**精确率 vs 召回率是权衡**（[逻辑回归篇](/docs/machine-learning/logistic-regression)提过调阈值）：癌症筛查要高召回（漏诊代价大，宁可误诊）；垃圾邮件过滤要高精确（误杀正常邮件代价大，宁可漏放）。没有"哪个更重要"的通用答案，看业务代价。
+
+## 类别不平衡
+
+90% 正 10% 负时，模型倾向于全预测多数类（这样训练损失就低）。应对：
+
+- **改类权重**：`class_weight="balanced"` 让少数类损失权重放大，模型更重视。
+- **重采样**：过采样少数类（SMOTE 合成）或欠采样多数类。注意过采样易过拟合、欠采样丢信息。
+- **换指标**：别看准确率，看 F1/PR-AUC/ROC-AUC，它们对不平衡更鲁棒。
+- **调阈值**：默认 0.5 对不平衡不友好，按 PR 曲线选业务最优阈值。
+
+```python
+LogisticRegression(class_weight="balanced").fit(X_train, y_train)
+```
+
+不平衡不是要"消除"的毛病，是数据真实分布。应对目标是让模型在少数类上有用，而非把准确率刷高。
+
+## ROC / PR 曲线与 AUC
+
+分类器输出概率，不同阈值给不同 P/R。画成曲线能看全貌：
+
+- **ROC 曲线**：TPR vs FPR，AUC 衡量"正样本排在负样本前面"的概率。0.5=瞎猜、1=完美。
+- **PR 曲线**：Precision vs Recall，类别极不平衡时比 ROC 更敏感、更有信息。
+
+```python
+from sklearn.metrics import roc_auc_score, average_precision_score
+roc_auc_score(y_test, y_proba)          # ROC-AUC
+average_precision_score(y_test, y_proba)  # PR-AUC
+```
+
+AUC 的好处是不依赖特定阈值，衡量模型"排序能力"。但部署时要回到具体阈值的 P/R——AUC 高不代表你选的阈值业务上好用。
+
+## 交叉验证：稳估泛化
+
+单次训练/测试划分结果方差大（[数据划分篇](/docs/machine-learning/data-splitting)）。**K 折交叉验证**把训练数据分 K 份轮流验证，取平均分，得到更稳的泛化估计。
+
+```python
+from sklearn.model_selection import cross_val_score
+scores = cross_val_score(model, X, y, cv=5, scoring="f1")
+scores.mean(), scores.std()   # 不仅要均值，还要看方差稳定性
+```
+
+交叉验证用于**模型选择和超参搜索**，最终仍要留独立测试集做一次性评估。时序数据要用 `TimeSeriesSplit` 而非随机 K 折。
+
+## 超参数搜索
+
+模型有超参（学习率、树深度、正则 λ），不能从数据学，要人工设。**网格搜索**穷举组合、**随机搜索**随机采样、**贝叶斯优化**用历史结果指导下一轮。
+
+```python
+from sklearn.model_selection import GridSearchCV, RandomizedSearchCV
+param_grid = {"max_depth": [3, 5, 7], "n_estimators": [100, 200]}
+gs = GridSearchCV(model, param_grid, cv=5, scoring="f1").fit(X_train, y_train)
+gs.best_params_, gs.best_score_
+```
+
+要点：
+- **搜索要在交叉验证内**，否则选到的超参是"对验证集过拟合"。
+- **随机搜索常优于网格**——重要超参的影响远大于次要的，随机搜索在重要维度采样更密。
+- **大数据用贝叶斯优化**（Optuna/Hyperopt），少评估次数找到好配置。
+- **先粗搜再细搜**——别一开始就细网格，浪费算力。
+
+## 误差分析：看模型在哪崩了
+
+数字指标告诉你"平均多好"，误差分析告诉你"具体在哪类样本上崩"。这是改进模型的关键。
+
+```python
+# 找出预测错的样本，看共性
+wrong = X_test[y_test != y_pred]
+print(classification_report(y_test, y_pred))   # 哪类 P/R 低
+# 分桶看：某类样本、某特征区间是否系统性错
+```
+
+误差分析揭示：某类样本数量少→补数据或加权；某类特征缺失多→补特征；模型偏差系统性→换模型。**不看误差只调参是盲目优化**。
+
+## 模型保存与推理
+
+评估通过后要部署。保存模型、加载推理：
+
+```python
+import joblib
+joblib.dump(model, "model.pkl")           # 保存（含预处理）
+model = joblib.load("model.pkl")          # 加载
+pred = model.predict(new_X)               # 推理
+```
+
+工程要点：
+- **保存整个 pipeline**（预处理+模型），否则线上预处理不一致就崩。
+- **版本化**：模型、数据版本、超参一起记录，可复现可回滚。
+- **推理性能**：延迟/吞吐要满足线上要求；树模型推理快、大神经网络要优化（[推理部署篇](/docs/inference-deployment/serving)）。
+- **监控漂移**：上线后数据分布会变，监控输入分布和预测分布，定期再评估再训练。
+
+## 常见误区
+
+- **不看 Dummy 基线** → 不平衡数据准确率 90% 可能只是瞎猜水平，模型没真价值。
+- **只看准确率** → 不平衡时骗人，看 P/R/F1/AUC。
+- **精确率召回率不分场景** → 癌症要召回、垃圾邮件要精确，按业务代价权衡而非默认 F1。
+- **超参搜索不用交叉验证** → 选到的超参对验证集过拟合，泛化虚高。
+- **网格搜索太细** → 浪费算力，先粗搜定位再细搜。
+- **不做误差分析** → 只调平均指标，看不到模型在具体子群上崩，改进无方向。
+- **只保存模型不保存 pipeline** → 线上预处理和训练不一致，推理结果错乱。
+- **上线不监控漂移** → 分布变了模型静默失效，要监控输入/预测分布并定期再训。
+
+## 实践验收
+
+- [ ] 对一个不平衡数据，对比 Dummy、准确率、F1、ROC-AUC，说明为什么准确率骗人。
+- [ ] 写出混淆矩阵并手算 P/R/F1，解释业务场景下该侧重 P 还是 R。
+- [ ] 用 `class_weight="balanced"` 和调阈值改善少数类召回，对比前后指标。
+- [ ] 用 `GridSearchCV`（cv=5）搜索树模型超参，说明为何搜索要在交叉验证内。
+- [ ] 做一次误差分析：找出错分样本的共性（某类/某特征区间），提出改进方向。
+- [ ] 用 `joblib` 保存完整 pipeline 并加载推理，解释为何要存 pipeline 而非只存模型。
+- [ ] 设计一个上线监控方案：监控哪些分布、何时触发再训练。
+
+## 小结
+
+- 先立 Dummy/Business Baseline，模型必须明显超过基线才有意义；没有基线的指标是孤立的。
+- 准确率在不平衡时骗人，用 P/R/F1/ROC-AUC/PR-AUC；精确率召回率按业务代价权衡。
+- 类别不平衡应对：类权重、重采样、换指标、调阈值，目标是少数类有用而非刷高准确率。
+- 超参搜索在交叉验证内进行，先粗后细，大数据考虑贝叶斯优化。
+- 误差分析找模型崩点、指导改进方向；不看误差只调参是盲优化。
+- 部署存完整 pipeline、版本化、监控漂移并定期再训练——交付不止于跑通 notebook。

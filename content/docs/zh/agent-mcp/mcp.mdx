@@ -1,6 +1,148 @@
 ---
 title: MCP
-description: Host、Client、Server、Tools/Resources/Prompts、发现调用、传输与安全
+description: Host、Client、Server、Tools/Resources/Prompts、发现调用与传输与安全
 ---
 
-# MCP
+每个 Agent 都自己接工具，意味着每个应用要为每个工具写适配代码——N 个应用 × M 个工具 = N×M 份集成。MCP（Model Context Protocol）把这变成 N+M：工具按统一协议暴露，任何 MCP 兼容客户端都能用。本篇讲清 MCP 的架构、三大原语、发现调用和传输安全。
+
+## MCP 解决什么问题
+
+工具集成是 N×M 问题：
+
+- 每个应用（Claude Desktop、Cursor、自建 Agent）要接每个工具（GitHub、Slack、数据库）都得写专门适配。
+- 工具方要为每个应用做集成。
+- 换个 Agent 框架，所有工具集成重来。
+
+MCP 定义一个**统一协议**：工具按 MCP 标准暴露成 Server，任何 MCP 客户端都能用。工具方写一次 MCP Server，所有兼容客户端通用；应用方接一次 MCP 客户端，所有 MCP Server 通用。把 N×M 降到 N+M。
+
+<McpArchitecture />
+
+类比：MCP 之于 Agent 工具，如同 USB 之于外设、LSP 之于编辑器——一个标准协议让生态互通。
+
+## 架构：Host / Client / Server
+
+MCP 是客户端-服务器架构，含三个角色：
+
+- **Host** → 运行 LLM 的应用（如 Claude Desktop、Cursor IDE）。Host 管理对话、决定何时用工具。
+- **Client** → Host 内部连接 MCP Server 的组件，每个 Server 一个 Client，负责协议通信。
+- **Server** → 暴露能力的独立进程。每个 Server 接一个外部系统（GitHub Server、数据库 Server），按 MCP 协议提供工具/资源/提示。
+
+```
+[Host: Claude Desktop]
+  ├── Client A → [GitHub MCP Server] → GitHub API
+  ├── Client B → [Database MCP Server] → PostgreSQL
+  └── Client C → [Filesystem MCP Server] → 本地文件
+```
+
+Host 通过多个 Client 连多个 Server，每个 Server 接一个外部系统。LLM 看到的是所有 Server 暴露的能力的合集。
+
+## 三大原语
+
+MCP Server 暴露三种能力：
+
+**① Tools（工具）** → 可执行的函数，Agent 调用后产生副作用或返回结果。和[工具调用](/docs/llm-engineering/tool-calling)的概念一致：
+
+```
+Tool: search_issues
+  描述: 搜索 GitHub issues
+  参数: { repo: string, query: string }
+  返回: issue 列表
+```
+
+**② Resources（资源）** → 只读的数据源，Agent 可读取但不执行。如文件内容、数据库快照、配置：
+
+```
+Resource: file:///project/README.md
+  内容: 文件文本（只读）
+```
+
+**③ Prompts（提示）** → 预定义的提示模板，用户可选用。如"代码审查"提示模板、"生成测试"提示模板：
+
+```
+Prompt: code_review
+  描述: 审查给定代码
+  参数: { code: string }
+  模板: "请审查以下代码的安全性、可读性、正确性：{code}"
+```
+
+区别：Tools 是"做"（执行）、Resources 是"读"（取数据）、Prompts 是"说"（用模板引导对话）。
+
+## 发现与调用
+
+**发现** → Client 连上 Server 后，先获取 Server 提供的能力清单：
+
+```python
+# Client 发现 Server 的能力
+tools = client.list_tools()        # 所有可用工具
+resources = client.list_resources()  # 所有资源
+prompts = client.list_prompts()      # 所有提示模板
+```
+
+Host 把发现到的工具定义注入给 LLM（和普通工具调用一样）。LLM 决定调用某工具时，Host 通过 Client 转发给对应 Server 执行：
+
+```python
+# LLM 决定调 search_issues 工具
+result = client.call_tool("search_issues", {"repo": "owner/repo", "query": "bug"})
+# Client → Server → GitHub API → 结果回传
+```
+
+整个过程对 LLM 透明——LLM 不知道也不关心工具是本地的还是 MCP Server 提供的，它只看到统一的工具定义。
+
+## 传输层
+
+MCP 支持两种传输：
+
+- **stdio** → Server 作为 Host 的子进程，通过标准输入输出通信。适合本地工具（文件系统、本地数据库），低延迟、无需网络。
+- **HTTP + SSE** → Server 是远程服务，通过网络通信。适合远程工具（云 API、团队共享 Server），支持分布式。
+
+选择：本地工具用 stdio（简单快）、远程/共享工具用 HTTP（可分布式）。
+
+## 安全
+
+MCP 引入新的安全考量：
+
+**① Server 信任** → Server 是第三方代码，可能有 bug 或恶意。运行 Server 前要评估可信度，敏感环境用沙箱隔离。
+
+**② 权限范围** → Server 的能力范围要最小化。如 Filesystem Server 只允许访问特定目录、数据库 Server 只读。别给 Server 不必要的权限。
+
+**③ 用户确认** → 高危工具调用（写操作、删除）应让用户确认。MCP 协议支持用户审批流程。
+
+**④ 工具注入风险** → MCP Server 暴露的工具定义进 LLM 上下文，恶意 Server 可能通过工具 description 注入指令（[提示注入](/docs/llm-engineering/prompt-injection)的变体）。要审查 Server 暴露的描述。
+
+**⑤ 数据流向** → 明确哪些数据会发给 Server（可能泄露给第三方）。如把内部文档发给第三方 MCP Server 有泄露风险。
+
+MCP 让工具集成更容易，但也扩大了攻击面——不可信 Server、过大权限、工具注入都是风险点。
+
+## MCP 的现状
+
+MCP 是 Anthropic 提出的开放协议，生态在快速发展：
+
+- **官方 Server** → GitHub、Slack、Google Drive、PostgreSQL 等常用系统的 MCP Server 已有。
+- **Host 支持** → Claude Desktop、Cursor 等支持接 MCP Server。
+- **SDK** → TypeScript/Python SDK 帮助快速实现 Server。
+
+适合用 MCP 的场景：想给 Agent 接多个外部系统、希望工具复用跨应用、构建可扩展的工具生态。简单单应用单工具的场景直接写工具调用够，不必上 MCP。
+
+## 常见误区
+
+- **每个工具写适配** → N×M 集成成本高；MCP 统一协议降到 N+M。
+- **Tools/Resources/Prompts 分不清** → Tools 执行、Resources 只读、Prompts 模板；各司其职。
+- **给 Server 过大权限** → Server 是第三方代码，权限要最小化、沙箱隔离。
+- **不审查 Server 的工具描述** → 工具描述进 LLM 上下文，恶意 Server 可注入；审查描述。
+- **忽视数据流向** → 发给 Server 的数据可能泄露第三方；明确数据流向。
+- **简单场景硬上 MCP** → 单应用单工具直接工具调用够；MCP 适合多系统多应用复用。
+
+## 实践验收
+
+- [ ] 解释 MCP 解决的 N×M 问题，说明它如何降到 N+M（类比 USB/LSP）。
+- [ ] 画出 Host/Client/Server 架构，说明各角色职责。
+- [ ] 区分 Tools（执行）/Resources（只读）/Prompts（模板）三大原语，各举一例。
+- [ ] 说明发现（list_tools）和调用（call_tool）流程，解释为何对 LLM 透明。
+- [ ] 列举 MCP 的安全风险（Server 信任/权限/工具注入/数据流向），各有什么对策。
+
+## 小结
+
+- MCP 用统一协议把工具集成从 N×M 降到 N+M：工具方写一次 Server、应用方接一次 Client，生态互通。
+- 架构：Host（运行 LLM 的应用）内多个 Client 各连一个 Server（接外部系统的独立进程）。
+- 三大原语：Tools（执行有副作用）、Resources（只读数据）、Prompts（提示模板）；发现（list）+ 调用（call）对 LLM 透明。
+- 传输：stdio（本地快）或 HTTP+SSE（远程可分布）；安全：Server 信任评估、权限最小化、用户确认高危、审查工具描述防注入、明确数据流向。

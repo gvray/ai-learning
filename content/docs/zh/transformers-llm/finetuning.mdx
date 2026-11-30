@@ -3,4 +3,180 @@ title: 微调
 description: SFT、LoRA、QLoRA、数据集构建与训练流程
 ---
 
-# 微调
+[预训练篇](/docs/transformers-llm/pretraining)的模型只会续写，不会按指令回答。微调（fine-tuning）让它学会对话格式、特定领域能力。本篇讲 SFT（监督微调）、LoRA/QLoRA（参数高效微调）、数据集怎么建、训练流程怎么跑——这是把基座模型变成可用助手的关键一步。
+
+## 为什么需要微调
+
+预训练模型的能力是"续写"——给它"中国的首都是"，它续"北京"；但给它"请告诉我中国的首都"，它可能续"在哪个省"而非回答"北京"。它没学过"指令-回答"格式。
+
+微调的作用：
+
+- **SFT（Supervised Fine-Tuning）** → 用"指令-回答"对教模型按指令格式输出，从"续写机器"变成"对话助手"。
+- **领域适配** → 在领域数据上微调，让通用模型在医疗/法律/代码等垂直领域更强。
+- **风格/格式** → 让模型按特定格式输出（JSON、特定语气、特定安全规范）。
+
+微调成本低（相对预训练），但塑造行为方式的效果显著。
+
+## 全参数微调 vs 参数高效微调
+
+**全参数微调（Full FT）** → 更新模型所有参数。效果上限高，但要存完整模型梯度和优化器状态，显存需求大（约 4-6 倍模型参数量的显存），且每个微调版本要存一份完整模型。
+
+**参数高效微调（PEFT）** → 只更新少量参数（其余冻结），显存省、存档小。最流行的是 LoRA。
+
+选型：资源充足追求上限用全参数；显存有限或要多版本用 LoRA。多数场景 LoRA 性价比远超全参数。
+
+## LoRA：低秩适配
+
+洞察：微调时权重的变化量 ΔW 是低秩的——不需要更新整个 W，学一个低秩近似就行。
+
+LoRA 把权重变化拆成两个小矩阵：`W_new = W_frozen + A·B`，其中 A (d×r)、B (r×d)，r 是秩（如 8/16/64），远小于 d。只训练 A 和 B（参数量 2·d·r ≪ d²），W 冻结。
+
+```
+原始:  y = W·x              W: d×d, 全训
+LoRA:  y = (W_frozen + A·B)·x   只训 A(d×r)、B(r×d)
+```
+
+```python
+from peft import LoraConfig, get_peft_model
+
+config = LoraConfig(
+    r=8, lora_alpha=16, lora_dropout=0.05,
+    target_modules=["q_proj", "v_proj", "k_proj", "o_proj"],  # 应用到 attention 投影
+    task_type="CAUSAL_LM",
+)
+model = get_peft_model(base_model, config)
+model.print_trainable_parameters()  # 只有 ~1% 参数可训
+```
+
+**LoRA 的优势**：
+- **显存省** → 只存 A、B 的梯度和优化器状态，冻结的基座不用存优化器状态。
+- **存档小** → 微调结果只存 A、B（几十 MB），不用存整个模型（几 GB）。
+- **可插拔** → 同一基座挂多个 LoRA 适配不同任务，推理时加切换。
+- **效果接近全参数** → 多数任务 LoRA 达到全参数 90%+ 的效果。
+
+**关键超参**：
+- **r（秩）** → 越大表达力越强但参数多，8-64 常用，简单任务 8 够、复杂任务 64。
+- **alpha** → 缩放因子，等效学习率倍数，通常设 r 的 1-2 倍。
+- **target_modules** → 应用到哪些层，attention 的 Q/V 投影是经典选择，加 K/O 或 FFN 效果可能更好。
+
+## QLoRA：量化基座 + LoRA
+
+LoRA 省了优化器显存，但基座模型本身仍要占满显存（7B 模型 fp16 约 14GB）。QLoRA 把冻结的基座量化到 4bit（约 3.5GB），只在 LoRA 的 A/B 上反传：
+
+- 基座 4bit 量化存储（NF16 等量化方案），前向时反量化计算。
+- LoRA 参数保持 fp16/bf16 训练。
+- 显存大幅下降，7B 模型单卡 24GB 可训。
+
+```python
+from transformers import BitsAndBytesConfig
+import torch
+
+bnb_config = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_compute_dtype=torch.bfloat16,
+)
+base_model = AutoModelForCausalLM.from_pretrained(
+    "...", quantization_config=bnb_config
+)
+# 再套 LoRA
+model = get_peft_model(base_model, lora_config)
+```
+
+QLoRA 让消费级 GPU 微调 7B-13B 模型成为可能，是个人/小团队微调的主流方案。代价：量化有轻微精度损失、训练略慢（反量化开销）。
+
+## 数据集构建：SFT 的核心
+
+SFT 效果高度依赖数据质量。数据集是"指令-回答"对：
+
+```json
+{"instruction": "把下面的句子翻译成英文", "input": "今天天气真好", "output": "The weather is nice today."}
+{"instruction": "解释什么是梯度下降", "output": "梯度下降是一种优化算法..."}
+```
+
+**数据质量要点**：
+- **指令多样** → 覆盖目标任务的各种问法，避免模型只认特定模板。
+- **回答高质量** → 回答要正确、清晰、风格一致；噪声回答会让模型学坏。
+- **量与质权衡** → 几千条高质量数据常胜过几万条低质数据（LIMA 论证 1k 高质量数据能微调出强模型）。
+- **格式统一** → 用对话模板（ChatML 等）包好，模型学会格式。
+
+**对话模板**（ChatML 示例）：
+
+```
+<|im_start|>user
+用户的指令<|im_end|>
+<|im_start|>assistant
+期望的回答<|im_end|>
+```
+
+模板里的特殊 token 是模型学会的控制符（[分词篇](/docs/transformers-llm/tokenization)），微调时必须用基座预训练约定的一致模板，否则模型不知所云。
+
+## 训练流程
+
+```python
+from transformers import TrainingArguments, Trainer
+
+# 1. 加载基座（QLoRA 或全精度）
+# 2. 套 LoRA（如用）
+# 3. 准备数据集（tokenize + 套对话模板 + 只在 answer 部分算 loss）
+# 4. 训练
+
+training_args = TrainingArguments(
+    output_dir="./sft",
+    num_train_epochs=3,
+    per_device_train_batch_size=4,
+    gradient_accumulation_steps=4,   # 等效 batch=16
+    learning_rate=2e-4,              # LoRA 比全参数 FT 用更大 lr
+    warmup_ratio=0.03,
+    lr_scheduler_type="cosine",
+    logging_steps=10,
+    save_strategy="epoch",
+    bf16=True,                       # 用 bf16 省显存
+)
+
+trainer = Trainer(model=model, args=training_args, train_dataset=tokenized_ds)
+trainer.train()
+```
+
+**关键细节**：
+- **只在回答部分算 loss** → prompt 部分不算 loss（mask 掉），模型只学"怎么回答"不学"怎么提问"。
+- **LoRA 的 lr 比全参数大** → 通常 1e-4 到 5e-4，全参数 FT 通常 1e-5 到 5e-5。
+- **gradient accumulation** → 显存不够时小 batch 累积梯度模拟大 batch。
+- **eval 防过拟合** → SFT 数据少易过拟合，留验证集监控、早停。
+
+## 微调 vs RAG vs 对齐
+
+三者定位不同，常组合使用：
+
+- **微调** → 把知识/能力"焊"进模型权重，适合稳定的能力/风格/格式。成本中，更新慢。
+- **RAG** → 检索外部知识喂进上下文，适合频繁变化的知识。成本低，实时。
+- **对齐（RLHF/DPO）** → 调整模型偏好（有用性、安全性），不改能力改价值观。
+
+知识频繁变化用 RAG；能力/风格要固化用微调；行为偏好用对齐。很多生产系统三者结合。
+
+## 常见误区
+
+- **微调教模型新知识** → 微调适合能力/风格，知识更新用 RAG 更合适；微调灌知识易遗忘、难更新。
+- **LoRA r 越大越好** → r 大参数多但可能过拟合、显存增；简单任务 r=8 够。
+- **忽视数据质量** → 几千高质量 &gt; 几万低质；SFT 效果主要被数据质量限制。
+- **对话模板和基座不一致** → 用了基座没学过的模板/特殊 token，模型不知所云；严格用基座约定的模板。
+- **全 prompt 算 loss** → 模型学"怎么提问"而非"怎么回答"；只在回答部分算 loss。
+- **LoRA 的 lr 用全参数的值** → LoRA 要更大 lr（1e-4 量级），全参数 lr（1e-5）太小训不动。
+- **不验证过拟合** → SFT 数据少易过拟合，留验证集早停；过拟合的模型在训练集外表现差。
+
+## 实践验收
+
+- [ ] 解释 SFT 的作用（从续写到对话），说明为什么预训练模型不会直接按指令回答。
+- [ ] 说明 LoRA 的原理（低秩 ΔW=A·B），算 r=8、d=4096 时参数量对比全参数。
+- [ ] 用 peft + transformers 在 7B 模型上配 LoRA/QLoRA，打印可训参数占比（应约 1%）。
+- [ ] 构建 SFT 数据集（指令-回答对），用 ChatML 模板 tokenize，说明只在回答部分算 loss。
+- [ ] 跑通 SFT 训练（LoRA + cosine + bf16 + grad accumulation），说明各超参选择。
+- [ ] 区分微调、RAG、对齐的定位，各举一个适用场景。
+
+## 小结
+
+- SFT 用指令-回答对教模型按指令回答，从续写机器变对话助手；数据质量比数量重要。
+- 全参数微调效果上限高但显存大；LoRA 只训低秩 ΔW=A·B，省显存、存档小、可插拔，效果接近全参数。
+- QLoRA = 4bit 量化基座 + LoRA，让消费级 GPU 微调 7B-13B 成为可能。
+- 数据集用基座约定的对话模板（如 ChatML）、指令多样、回答高质量、只在回答部分算 loss。
+- LoRA 用更大 lr（1e-4 量级）、防过拟合早停；微调适合能力/风格，知识更新用 RAG，偏好用对齐。

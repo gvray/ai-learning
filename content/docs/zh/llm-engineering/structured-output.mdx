@@ -3,4 +3,149 @@ title: 结构化输出
 description: JSON Schema、类型校验、约束输出与错误恢复
 ---
 
-# 结构化输出
+LLM 默认输出自然语言，但应用常常要结构化数据（JSON、表格）来喂下游程序。让模型稳定输出可解析的结构化数据，是 LLM 应用落地的关键工程问题。本篇讲清约束输出、Schema 校验、错误恢复。
+
+## 为什么结构化输出难
+
+让模型输出 JSON 看似简单（prompt 里写"输出 JSON"），但生产中会遇：
+
+- **格式不稳** → 模型偶尔加解释文字（"好的，这是结果：\{...\}"）、markdown 代码块包裹、尾随逗号。
+- **字段缺失/类型错** → 要 number 给 string、要枚举给了个不在枚举的值、漏字段。
+- **嵌套结构乱** → 数组套对象时括号匹配错、层级错。
+
+这些在 prompt 里靠"请严格输出 JSON"不能完全杜绝——需要更强的约束机制。
+
+<StructuredOutputDemo />
+
+## 三层保障
+
+**① Prompt 约束（基础）** → 在 prompt 里给 schema 示例和明确约束：
+
+```text
+提取用户信息，严格输出如下 JSON 格式（不要任何其他文字）：
+{"name": str, "age": int, "city": str}
+
+示例：
+输入：张三，28岁，北京
+输出：{"name": "张三", "age": 28, "city": "北京"}
+```
+
+这是最弱保障——模型大概率照做，但偶发违规。
+
+**② Schema 约束输出（强）** → 用供应商的 structured output / response_format 功能，强制模型按 JSON Schema 输出：
+
+```python
+from pydantic import BaseModel
+
+class UserInfo(BaseModel):
+    name: str
+    age: int
+    city: str
+
+response = client.beta.chat.completions.parse(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "提取：张三，28岁，北京"}],
+    response_format=UserInfo,   # 强制按 schema 输出
+)
+user = response.choices[0].message.parsed   # 直接拿到 Pydantic 对象
+```
+
+OpenAI 的 `response_format`、Anthropic 的 tool_use 都能约束模型在生成时就遵循 schema（底层用约束解码/grammar），比纯 prompt 稳定得多。**生产首选这个**。
+
+**③ 校验 + 重试（兜底）** → 拿到输出后用 Pydantic 校验，校验失败重试或修复：
+
+```python
+from pydantic import ValidationError
+
+for attempt in range(3):
+    raw = call_llm(prompt)
+    try:
+        result = UserInfo.model_validate_json(raw)
+        break
+    except ValidationError as e:
+        prompt += f"\n上次输出格式错误：{e}，请修正。"
+else:
+    raise RuntimeError("结构化输出重试失败")
+```
+
+三层结合：prompt 设期望、schema 强约束、校验兜底，结构化输出才稳。
+
+## JSON Schema 与 Pydantic
+
+JSON Schema 是描述 JSON 结构的标准；Pydantic 是 Python 的数据校验库，能从类型注解生成 schema。两者配合：
+
+```python
+from pydantic import BaseModel, Field
+from typing import Literal
+
+class Review(BaseModel):
+    sentiment: Literal["正面", "负面", "中性"]
+    score: float = Field(ge=0, le=1, description="情感分数 0-1")
+    keywords: list[str] = Field(max_length=5, description="最多 5 个关键词")
+    summary: str = Field(max_length=100)
+
+# Pydantic 自动生成 JSON Schema，传给模型的 response_format
+schema = Review.model_json_schema()
+```
+
+Pydantic 的好处：类型注解即 schema、自动校验、描述字段帮助模型理解。给模型的 schema 带字段描述（description），模型输出质量更高。
+
+## 约束输出的底层
+
+供应商的 structured output 不只是"prompt 加约束"——它用**约束解码**（constrained decoding）：在每个 token 生成时，只允许符合 schema 的 token。比如 schema 要 `"age": int`，生成到 `"age": "` 后只允许数字 token、不允许字母。这从生成机制上保证输出合法 JSON。
+
+代价：约束解码略增延迟、可能限制模型表达（强约束下某些内容生成不出来）。但对结构化任务，稳定性收益远大于代价。
+
+## 错误恢复策略
+
+即使有约束，仍要处理失败：
+
+- **重试 + 错误反馈** → 校验失败把错误信息加进 prompt 让模型修。
+- **降级** → 多次重试仍失败，降级为自然语言输出 + 正则提取关键字段。
+- **默认值** → 非关键字段给默认值，保证流程不中断。
+- **人工兜底** → 高价值场景标记失败转人工。
+
+```python
+def safe_extract(text, max_retries=2):
+    for i in range(max_retries):
+        try:
+            return Review.model_validate_json(call_llm(prompt(text, prev_error=None if i==0 else last_err)))
+        except ValidationError as e:
+            last_err = str(e)
+    # 降级：默认值
+    return Review(sentiment="中性", score=0.5, keywords=[], summary="")
+```
+
+## 流式结构化的特殊处理
+
+[流式篇](/docs/llm-engineering/streaming)提过：流式下 JSON 边到边不完整，无法直接 parse。两种做法：
+
+- **等结束再 parse** → 简单，但失去流式（要等全部）。
+- **增量 parser** → `partial-json-parser` 等库能解析不完整 JSON 的已确定部分，边到边更新 UI。适合要流式展示结构化进度的场景（如逐字段显示抽取结果）。
+
+## 常见误区
+
+- **只靠 prompt 约束 JSON** → 偶发违规（加解释、markdown 包裹、尾逗号）；用 schema 约束输出 + 校验兜底。
+- **不给字段描述** → schema 只写类型不写 description，模型猜字段含义，质量差。
+- **校验失败直接抛错** → 单次失败中断流程；要重试 + 错误反馈，失败再降级。
+- **忽视约束解码的代价** → 强约束略增延迟、可能限制表达；按需用，不是所有字段都要强约束。
+- **流式硬 parse 不完整 JSON** → 直接 json.loads 抛异常；用增量 parser 或等结束。
+- **schema 过度复杂** → 嵌套太深、字段太多模型易出错；拆成多步抽取更稳。
+- **不测边界** → 空输入、超长输入、特殊字符都要测 schema 是否兜住。
+
+## 实践验收
+
+- [ ] 对比纯 prompt 约束和 response_format 约束的稳定性（跑 100 次看违规率），说明为何要 schema 约束。
+- [ ] 用 Pydantic 定义含枚举/范围/列表长度约束的 schema，带字段描述，传给 response_format。
+- [ ] 实现校验 + 重试 + 错误反馈的恢复流程，说明错误信息反馈如何帮模型修正。
+- [ ] 实现降级策略（多次失败给默认值），说明为什么生产要有兜底。
+- [ ] 解释约束解码的原理（每步只允许符合 schema 的 token），说明它的代价。
+- [ ] 说明流式 + 结构化的难点，对比"等结束再 parse"和"增量 parser"两种做法。
+
+## 小结
+
+- 结构化输出难在格式不稳、字段错、嵌套乱；纯 prompt 约束不够，要三层保障。
+- 三层：prompt 约束（基础）→ schema 约束输出（强，用 response_format + 约束解码）→ 校验重试（兜底）。
+- 用 Pydantic 定义 schema（类型+约束+描述），描述字段帮助模型理解，自动生成 JSON Schema。
+- 约束解码从生成机制保证合法 JSON，代价是略增延迟、可能限制表达。
+- 错误恢复：重试+错误反馈 → 降级默认值 → 人工兜底；流式结构化用增量 parser 或等结束。

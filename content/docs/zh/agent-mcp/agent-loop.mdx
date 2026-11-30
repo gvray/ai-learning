@@ -3,4 +3,155 @@ title: Agent 循环
 description: 推理与行动、工具返回、重试、终止条件与人工审批
 ---
 
-# Agent 循环
+Agent 的核心是循环——LLM 反复"观察→思考→行动"直到完成。但循环怎么转、何时停、出错怎么办、何时该叫人，是工程化的关键。本篇讲清 Agent 循环的结构、终止条件、错误处理和人工审批。
+
+## 循环的基本结构
+
+一个 Agent 循环每轮做三件事：
+
+1. **观察（Observe）** → 看当前状态：用户目标、已执行步骤、工具返回的结果。
+2. **思考（Think）** → LLM 决定下一步：调什么工具、传什么参数、还是给最终答案。
+3. **行动（Act）** → 执行 LLM 决定的事：调工具或返回最终答案。
+
+```python
+def agent_loop(goal, tools, max_steps=20):
+    messages = [{"role": "user", "content": goal}]
+    for step in range(max_steps):
+        # 观察+思考：把完整历史给 LLM，让它决定下一步
+        resp = client.chat.completions.create(model="gpt-4o", messages=messages, tools=tools)
+        msg = resp.choices[0].message
+        messages.append(msg)
+
+        # 没有工具调用 = 模型给出最终答案
+        if not msg.tool_calls:
+            return msg.content
+
+        # 行动：执行工具，结果回传
+        for tc in msg.tool_calls:
+            result = dispatch(tc.function.name, json.loads(tc.function.arguments))
+            messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+
+    return "达到最大步数，未完成"
+```
+
+每轮都把**完整历史**给 LLM——它要知道前面调了什么工具、得到什么结果，才能决定下一步。这是 Agent 的"短期记忆"（[状态管理篇](/docs/agent-mcp/state-management)）。
+
+<AgentLoopDemo />
+
+## 终止条件
+
+循环必须有明确的终止条件，否则会无限转：
+
+- **模型给最终答案** → LLM 判断任务完成，不调工具直接回答，循环结束。这是最理想的终止。
+- **max_steps** → 达到最大步数强制停止，防死循环。通常 10-30，按任务复杂度设。
+- **max_tokens/成本上限** → 累计 token 超阈值停止，防失控烧钱。
+- **超时** → 总时长超限停止，防卡死。
+
+```python
+for step in range(max_steps):
+    if total_cost > budget_limit:
+        return "成本超限，停止"
+    if time.time() - start > timeout:
+        return "超时，停止"
+    # ... 循环体
+```
+
+**max_steps 是安全网** → Agent 可能陷入死循环（反复调同一工具、在两步间来回横跳）。没有 max_steps 会无限烧钱。设了之后即使逻辑有 bug 也会在有限步内停。
+
+## 工具返回与错误处理
+
+工具调用会失败——API 超时、参数错、权限不足。Agent 循环要妥善处理：
+
+**工具失败返回错误文本，而非抛异常**：
+
+```python
+def dispatch(name, args):
+    try:
+        return execute_tool(name, args)
+    except Exception as e:
+        return f"工具执行失败：{e}"   # 返回错误文本，不抛异常
+```
+
+为什么返回文本而非抛异常？因为 Agent 能**从错误中恢复**——LLM 看到错误信息会调整策略（换个参数重试、换工具、或换思路）。抛异常直接中断循环，Agent 没机会自我修复。
+
+**重试与退避** → 瞬时错误（网络抖动、限流）可自动重试（[可靠性篇](/docs/llm-engineering/reliability)）。但重试次数要有限，避免对持久错误无限重试。
+
+**区分可恢复 vs 不可恢复** → 参数错（可恢复，LLM 改参数重来）vs 权限不足（不可恢复，需人工介入）。
+
+## 人工审批（Human-in-the-loop）
+
+Agent 能调工具影响真实世界，高危操作必须人工审批：
+
+```python
+def dispatch(name, args):
+    if name in DANGEROUS_TOOLS:   # 删除数据、转账、发邮件
+        approved = request_human_approval(name, args)
+        if not approved:
+            return "操作被人工拒绝，请换方案"
+    return execute_tool(name, args)
+```
+
+人工审批的设计：
+
+- **工具分级** → 只读工具自动执行、写操作需确认、高危操作必须人工审批。
+- **审批请求清晰** → 给人看清楚"Agent 要做什么、什么参数、为什么"，便于判断。
+- **超时处理** → 审批超时按拒绝处理（保守），别卡死循环。
+- **异步审批** → Agent 可挂起等待审批，审批通过后恢复（[状态管理篇](/docs/agent-mcp/state-management)讲持久化）。
+
+[提示注入篇](/docs/llm-engineering/prompt-injection)强调过：Agent 被注入后可能调危险工具，人工审批是最有效的安全层——即使模型被诱导要删数据，没人确认就不执行。
+
+## 循环的常见问题
+
+**死循环** → Agent 反复调同一工具或来回横跳。对策：max_steps 兜底 + 检测重复行为（连续 N 步调同一工具同一参数则强制终止或注入提示）。
+
+**偏离目标** → Agent 越走越偏，忘了原始目标。对策：定期在 prompt 里重申目标 + 检查当前进展（"你还在为原始目标工作吗？"）。
+
+**步数爆炸** → 复杂任务 Agent 走太多步，成本和延迟失控。对策：[规划篇](/docs/agent-mcp/planning)的"先规划再执行"比边走边想更省步数。
+
+**上下文膨胀** → 每轮带完整历史，多轮后 prompt 爆炸。对策：[状态管理篇](/docs/agent-mcp/state-management)的历史压缩和摘要。
+
+## 可观测性
+
+Agent 循环是黑盒，不记录无法调试：
+
+- **每步记录** → 每轮的思考、工具调用、参数、返回结果、耗时、token 成本。
+- **轨迹回放** → 能重放一次 Agent 执行的全过程，定位哪步出错。
+- **指标** → 平均步数、成功率、单任务成本、工具调用分布。
+
+```python
+log = {
+    "goal": goal,
+    "steps": [
+        {"thought": ..., "tool": ..., "args": ..., "result": ..., "latency_ms": ..., "tokens": ...},
+        ...
+    ],
+    "total_steps": step, "total_cost": cost, "success": success,
+}
+```
+
+Agent 出问题时，没有逐步轨迹只能瞎猜——可观测性是 Agent 工程化的前提（[可观测性篇](/docs/inference-deployment/observability)）。
+
+## 常见误区
+
+- **不设 max_steps** → Agent 死循环无限烧钱；必须有步数/成本/超时终止条件。
+- **工具失败抛异常** → 中断循环，Agent 没机会自我修复；返回错误文本让 LLM 调整。
+- **不分级全自动执行** → 高危操作没人工审批，被注入后造成真损失；工具分级 + 人工审批。
+- **不记轨迹** → 出错无法定位哪步问题；每步记录思考/工具/参数/结果。
+- **不处理死循环** → 反复调同一工具；检测重复行为 + max_steps 兜底。
+- **忽视上下文膨胀** → 多轮后 prompt 爆炸；历史压缩/摘要。
+
+## 实践验收
+
+- [ ] 实现 Agent 循环（观察→思考→行动），每轮带完整历史，说明为什么。
+- [ ] 设三种终止条件（最终答案/max_steps/成本上限），说明各自防什么。
+- [ ] 实现工具错误处理（返回错误文本而非抛异常），演示 Agent 从错误中自我恢复。
+- [ ] 实现工具分级 + 高危人工审批，说明为何这是防注入的最有效层。
+- [ ] 实现轨迹记录（每步思考/工具/参数/结果/耗时），回放一次执行定位问题。
+
+## 小结
+
+- Agent 循环每轮：观察（看状态+工具返回）→ 思考（LLM 决定下一步）→ 行动（调工具或给答案）；每轮带完整历史。
+- 终止条件：模型给最终答案（理想）/ max_steps（防死循环）/ 成本上限 / 超时；max_steps 是安全网。
+- 工具失败返回错误文本而非抛异常——Agent 能从错误中自我恢复；区分可恢复（改参数）vs 不可恢复（人工介入）。
+- 高危操作人工审批是最有效安全层：工具分级、审批请求清晰、超时按拒绝、异步挂起。
+- 死循环/偏离/步数爆炸/上下文膨胀是常见问题；可观测性（每步轨迹记录）是调试前提。

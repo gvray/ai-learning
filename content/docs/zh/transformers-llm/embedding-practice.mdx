@@ -3,4 +3,145 @@ title: Embedding 实践
 description: 加载嵌入向量、相似度计算与可视化
 ---
 
-# Embedding 实践
+[直觉篇](/docs/transformers-llm/embedding-intuition)讲了 embedding 的几何语义，本篇落到代码：怎么加载现成的词向量、算相似度、找近义词、把高维向量可视化。用真实向量跑一遍，语义空间的"相似词靠近"就不再是抽象说法。
+
+## 用 sentence-transformers 算句向量
+
+token embedding 是单个词的向量，但很多任务（检索、聚类、相似度）需要整句话的向量。sentence-transformers 把句子里所有 token embedding 聚合成一个固定长度的句向量：
+
+```bash
+pip install sentence-transformers
+```
+
+```python
+from sentence_transformers import SentenceTransformer
+import numpy as np
+
+model = SentenceTransformer("all-MiniLM-L6-v2")   # 轻量英文模型，384 维
+
+sentences = [
+    "猫是一种常见的宠物",
+    "狗是人类忠诚的伙伴",
+    "今天天气真不错",
+    "汽车在高速上飞驰",
+]
+embs = model.encode(sentences)   # (4, 384)
+print(embs.shape)
+```
+
+## 相似度计算
+
+句向量算出来后，相似度就是余弦：
+
+```python
+def cosine(a, b):
+    return a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-12)
+
+# 相似度矩阵
+sim = np.zeros((len(sentences), len(sentences)))
+for i in range(len(sentences)):
+    for j in range(len(sentences)):
+        sim[i, j] = cosine(embs[i], embs[j])
+
+# 期望：猫/狗 句相似度高、天气/汽车 句相似度低
+print(sim)
+```
+
+你会发现"猫是宠物"和"狗是伙伴"相似度明显高于和"天气""汽车"的——模型从训练中学到了"猫狗都是动物/宠物"这一语义关系，并编码进向量方向。
+
+## 找近义词
+
+给一个查询向量，在向量库里找余弦相似度最高的 k 个：
+
+```python
+def top_k(query_emb, corpus_embs, k=3):
+    sims = corpus_embs @ query_emb / (
+        np.linalg.norm(corpus_embs, axis=1) * np.linalg.norm(query_emb) + 1e-12)
+    idx = np.argsort(-sims)[:k]
+    return idx, sims[idx]
+
+query = model.encode(["小猫吃什么"])
+corpus = model.encode(["猫咪的饮食", "狗的品种", "天气预报", "宠物喂养指南"])
+idx, sims = top_k(query, corpus, k=2)
+# 期望命中"猫咪的饮食"和"宠物喂养指南"
+```
+
+这就是向量检索（[RAG 板块](/docs/rag)的基础）的核心：把查询和文档都编码成向量，按相似度召回。
+
+## 加载 LLM 的 token embedding
+
+也可以直接拿 LLM 的嵌入矩阵，看单个 token 的向量：
+
+```python
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+model_name = "gpt2"
+tok = AutoTokenizer.from_pretrained(model_name)
+model = AutoModelForCausalLM.from_pretrained(model_name)
+
+# 嵌入矩阵：(词表大小, 维度)
+emb_matrix = model.get_input_embeddings().weight.detach().numpy()
+print(emb_matrix.shape)   # (50257, 768)
+
+# 取某 token 的向量
+cat_id = tok.encode(" cat", add_special_tokens=False)[0]
+cat_vec = emb_matrix[cat_id]
+```
+
+注意 GPT-2 的 " cat" 带前导空格（BPE 约定，[分词篇](/docs/transformers-llm/tokenization)）。比较 " cat" 和 " dog" 的余弦相似度，应高于 " cat" 和 " car"。
+
+## 降维可视化
+
+向量是几百到几千维，人眼看不了。用 t-SNE 或 UMAP 降到 2 维画散点，看语义聚类：
+
+```python
+from sklearn.manifold import TSNE
+import matplotlib.pyplot as plt
+
+words = ["猫", "狗", "兔子", "汽车", "卡车", "飞机", "红色", "蓝色", "绿色"]
+ids = [tok.encode(" " + w, add_special_tokens=False)[0] for w in words]
+vecs = emb_matrix[ids]
+
+reduced = TSNE(n_components=2, perplexity=3, random_state=42).fit_transform(vecs)
+
+plt.figure(figsize=(6, 5))
+for w, (x, y) in zip(words, reduced):
+    plt.scatter(x, y)
+    plt.annotate(w, (x, y))
+plt.show()
+```
+
+期望看到动物聚一团、交通工具一团、颜色一团——语义类别对应空间区域。t-SNE 是非线性降维，保持局部邻域结构（相近的还相近），但全局距离别当真。
+
+## 实践要点
+
+- **归一化** → 算余弦前先归一化向量（`v / |v|`），之后内积即余弦，批量计算快。
+- **向量库** → 文档量大时别用 numpy 暴扫，用 FAISS / Milvus 等向量数据库，支持近似最近邻（ANN）加速百万级检索。
+- **模型选择** → 句向量用 sentence-transformers 系列；token 级向量直接取 LLM 嵌入矩阵；中文场景选中文优化的模型。
+- **t-SNE 超参** → perplexity 影响聚类形态，样本少时调小（5-30）；别用 t-SNE 距离做定量结论，只看聚类趋势。
+
+## 常见误区
+
+- **拿原始 LLM 输出当句向量** → decoder-only LLM 的最后隐状态不是好的句向量（没专门训练聚合）；用 sentence-transformers 或加 pooling。
+- **算余弦不归一化** → 数值不稳；先归一化再内积更高效准确。
+- **用欧氏距离做相似度** → 受向量长度影响，余弦更稳（[直觉篇](/docs/transformers-llm/embedding-intuition)）。
+- **t-SNE 当定量工具** → 它是可视化工具，降维后的距离和聚类形状不能当真，只看局部邻域。
+- **小语料硬上 FAISS** → 几千条以下 numpy 暴扫够快，FAISS 的索引构建开销不值得。
+- **忽视前导空格** → GPT 系 " cat" 和 "cat" 是不同 token，取向量时要注意 tokenizer 约定。
+
+## 实践验收
+
+- [ ] 用 sentence-transformers 编码一组句子，算相似度矩阵，验证语义相近的句子相似度高。
+- [ ] 实现 top-k 向量检索，给查询句子召回最相似的文档，说明这是 RAG 的基础。
+- [ ] 加载 GPT-2 嵌入矩阵，取 " cat"/" dog"/" car" 的向量，比较余弦相似度是否符合直觉。
+- [ ] 用 t-SNE 把一组词的 embedding 降到 2 维画散点，观察语义聚类，解释 t-SNE 的局限。
+- [ ] 实现向量归一化 + 内积批量相似度计算，对比未归一化的稳定性。
+- [ ] 解释为什么不能用 decoder-only LLM 的最后隐状态直接当句向量。
+
+## 小结
+
+- 句向量用 sentence-transformers（专门聚合训练）；token 向量直接取 LLM 嵌入矩阵。
+- 相似度用余弦（归一化后内积），找近义词/向量检索本质是 top-k 余弦召回。
+- 高维向量用 t-SNE/UMAP 降维可视化看聚类，但只能看趋势、不能当定量工具。
+- 大规模检索用 FAISS/向量数据库做近似最近邻；小语料 numpy 暴扫够用。
+- 注意 tokenizer 约定（前导空格）、归一化、模型选择（句向量别用裸 LLM 隐状态）。

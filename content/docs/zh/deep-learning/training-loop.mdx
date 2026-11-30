@@ -1,6 +1,179 @@
 ---
-title: 训练循环
-description: Batch、Epoch、验证、Checkpoint、过拟合与训练诊断
+title: 训练循环与诊断
+description: 验证、早停、过拟合诊断与调试
 ---
 
-# 训练循环
+[PyTorch 篇](/docs/deep-learning/pytorch)给了训练循环的骨架，[优化器篇](/docs/deep-learning/optimizer)解决了参数更新。本篇把骨架补全成生产级：验证集评估、早停、学习率调度、日志、以及最重要的——怎么从训练/验证曲线诊断过拟合/欠拟合并对症下药。模型训不好，80% 是这块没做对。
+
+## 完整训练循环
+
+```python
+import torch
+from torch.utils.data import DataLoader
+
+def train(model, train_loader, val_loader, criterion, optimizer, scheduler,
+          num_epochs, device, patience=5):
+    best_val, best_state, wait = float("inf"), None, 0
+    history = {"train_loss": [], "val_loss": [], "val_acc": []}
+
+    for epoch in range(num_epochs):
+        # ---- 训练 ----
+        model.train()
+        running = 0.0
+        for X, y in train_loader:
+            X, y = X.to(device), y.to(device)
+            logits = model(X)
+            loss = criterion(logits, y)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            running += loss.item() * X.size(0)
+        train_loss = running / len(train_loader.dataset)
+
+        # ---- 验证 ----
+        val_loss, val_acc = evaluate(model, val_loader, criterion, device)
+
+        # ---- 记录与调度 ----
+        history["train_loss"].append(train_loss)
+        history["val_loss"].append(val_loss)
+        history["val_acc"].append(val_acc)
+        scheduler.step()
+        print(f"epoch {epoch}: train={train_loss:.4f} val={val_loss:.4f} acc={val_acc:.3f}")
+
+        # ---- 早停 ----
+        if val_loss < best_val:
+            best_val, best_state, wait = val_loss, model.state_dict(), 0
+        else:
+            wait += 1
+            if wait >= patience:
+                print(f"early stop at epoch {epoch}")
+                break
+
+    model.load_state_dict(best_state)     # 恢复最佳
+    return history
+
+def evaluate(model, loader, criterion, device):
+    model.eval()
+    running, correct = 0.0, 0
+    with torch.no_grad():
+        for X, y in loader:
+            X, y = X.to(device), y.to(device)
+            logits = model(X)
+            running += criterion(logits, y).item() * X.size(0)
+            correct += (logits.argmax(1) == y).sum().item()
+    return running / len(loader.dataset), correct / len(loader.dataset)
+```
+
+相比骨架版，补了：**验证评估、早停、最佳权重保存、历史记录、学习率调度、train/eval 模式切换**。每个都对诊断和泛化至关重要。
+
+## 训练/验证曲线：最重要的诊断工具
+
+画 `train_loss` 和 `val_loss` 随 epoch 的曲线，三种典型形态对应三种问题：
+
+**① 欠拟合**：训练损失和验证损失都高、都降不下去。
+- 模型容量不足（太浅/太窄）→ 加宽加深。
+- 学习率太小或训练不够久 → 升 lr 或多训。
+- 数据特征不够 → 改进特征或换结构。
+- 优化器卡住 → 换 Adam、加 warmup。
+
+**② 过拟合**：训练损失持续降、验证损失开始上升。
+- 模型太复杂 → 减容量、加正则（weight_decay、dropout）。
+- 数据太少 → 数据增强、收集更多数据。
+- 早停 → 在验证损失最低点停（上面代码已实现）。
+
+**③ 理想**：训练和验证都降、差距小、验证稳定低位。差距小=泛化好。
+
+下面的交互组件让你拖动模型容量/正则强度，直接看三种形态怎么转换。
+
+<TrainingDiagnosis />
+
+下面的交互组件让你拖动模型容量/正则强度，直接看三种形态怎么转换。
+
+## 早停：最简单有效的正则
+
+验证损失不再下降（甚至上升）时停训，保存最佳权重。原理：训练越久模型越贴训练数据、泛化越差；在验证最优处停能拿到泛化最好的点。
+
+```python
+patience = 5      # 验证 loss 连续 5 个 epoch 不降就停
+```
+
+- **patience** 容忍多少轮不降：太小早停过早（验证有波动）、太大训太久过拟合。5-10 常用。
+- **必保存最佳权重** → 早停后恢复到验证最优那轮的权重，不是最后一轮。
+- 早停几乎无成本，是性价比最高的正则手段，默认开启。
+
+## 学习率调度实践
+
+[优化器篇](/docs/deep-learning/optimizer)讲了策略，这里讲怎么接入循环：
+
+```python
+scheduler = CosineAnnealingLR(optimizer, T_max=num_epochs)
+# 训练循环里每 epoch 末尾：
+scheduler.step()
+```
+
+配合早停时注意：调度按 epoch 推进，早停会提前结束、调度没走完，这正常。也可用 `ReduceLROnPlateau`：验证 loss 停滞时降 lr，更动态。
+
+## 过拟合的对策优先级
+
+发现验证 loss 上升（过拟合），按性价比排序：
+
+1. **早停** → 零成本，先开。
+2. **数据增强** → 图像翻转/裁剪、文本回译等，凭空扩数据，最有效。
+3. **正则** → weight_decay（AdamW）、dropout（隐藏层随机丢神经元）。
+4. **减容量** → 减层/减宽度，但别减到欠拟合。
+5. **收集更多数据** → 终极解法但成本高。
+
+反过来欠拟合的对策：加容量、升 lr、多训、改结构/特征、换优化器。
+
+## 梯度与权重统计：进阶诊断
+
+训练异常时，打印各层梯度/权重的统计量定位问题：
+
+```python
+for name, p in model.named_parameters():
+    if p.grad is not None:
+        print(f"{name}: grad_norm={p.grad.norm():.4e} "
+              f"w_norm={p.data.norm():.4e} "
+              f"grad_mean={p.grad.mean():.4e}")
+```
+
+- **梯度范数趋零** → 该层断了/死了（ReLU 全负、梯度消失），换激活或改初始化。
+- **梯度范数爆炸** → 梯度裁剪 `torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)`。
+- **权重全零/不动** → 学习率太低或对称性没破。
+- **梯度远大于权重** → 易发散，降 lr。
+
+每几个 epoch 记录一次这些统计，能在损失爆炸前抓到苗头。
+
+## 评估注意事项
+
+- **必须 `model.eval()`** → 关掉 dropout、BN 切到推理模式（用全局统计而非 batch 统计）。
+- **必须 `torch.no_grad()`** → 不算梯度、省内存。
+- **验证/测试不能参与训练** → 评估时别调 `optimizer.step()`、别 backward。
+- **指标用整个数据集算** → 按 batch 累加后除总数，别只看最后一个 batch。
+
+## 常见误区
+
+- **不看验证曲线** → 只看训练 loss 以为在学，实际已过拟合。必看验证。
+- **早停不保存最佳权重** → 停了但用最后一轮权重，可能已过拟合。必须存 best。
+- **评估不切 eval/no_grad** → dropout 仍随机丢、BN 用 batch 统计、白算梯度，结果错且慢。
+- **过拟合只减容量** → 减容量伤表达力；先开早停、加正则、做数据增强。
+- **欠拟合就猛加层** → 可能是 lr 太小或训练不够久；先查这些再加容量。
+- **不打印梯度统计** → 损失不降时盲调超参，不如先看各层梯度范数定位断点。
+- **测试集参与模型选择** → 用验证集选超参/早停，测试集只在最后评估一次，否则评估虚高（[数据划分篇](/docs/machine-learning/data-splitting)）。
+
+## 实践验收
+
+- [ ] 实现含验证、早停、最佳权重保存、学习率调度的完整训练循环，画出 train/val loss 曲线。
+- [ ] 给定一条训练/验证曲线，判断是欠拟合/过拟合/理想，并给出对症对策。
+- [ ] 解释早停的原理，说明 patience 太大/太小各自的问题，为什么必须保存最佳权重。
+- [ ] 实现各层梯度/权重统计打印，用它在"网络不学"时定位是哪层断了。
+- [ ] 在一个过拟合的任务上依次试早停、数据增强、weight_decay、dropout，对比验证曲线改善。
+- [ ] 解释 `model.eval()` 和 `torch.no_grad()` 各自的作用，说明评估时为何两者都要。
+
+## 小结
+
+- 完整训练循环 = 训练步 + 验证评估 + 早停 + 最佳权重保存 + 调度 + 模式切换；每个都对泛化和诊断关键。
+- 训练/验证曲线是核心诊断工具：都高=欠拟合、验证反弹=过拟合、差距小且低=理想。
+- 早停是性价比最高的正则：验证不降就停、恢复最佳权重，几乎零成本默认开。
+- 过拟合对策排序：早停 > 数据增强 > 正则 > 减容量 > 加数据；欠拟合先查 lr/训练时长再考虑加容量。
+- 进阶诊断靠梯度/权重统计：范数趋零=层断了、爆炸=要裁剪、不动=lr 太低或对称未破。

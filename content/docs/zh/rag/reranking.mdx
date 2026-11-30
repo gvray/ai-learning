@@ -3,4 +3,100 @@ title: 重排
 description: Cross-Encoder、候选排序与重排策略
 ---
 
-# 重排
+检索阶段用 embedding（双塔）做快速初筛召回 top-k，但 embedding 的精度有限——召回的相关文档排序不一定准。重排用更精确但更慢的模型对初筛结果精排，把最相关的提到前面。本篇讲清为什么重排、Cross-Encoder 原理和重排策略。
+
+## 为什么需要重排
+
+检索（向量/BM25）和重排解决不同问题：
+
+- **检索** → 从百万文档里快速召回 top-k（如 50 个），要求快、召回率高。用双塔模型（query 和 doc 分别 embedding 再算相似度），快但精度有限。
+- **重排** → 对召回的少量候选（50 个）精确排序，要求准。用 Cross-Encoder（query 和 doc 一起输入模型算相关性），准但慢（只能小批量）。
+
+两者是**漏斗**关系：检索宽进（召回多）、重排精排（排序准）。检索排序不准会导致：相关文档在 top-3 之外，[上下文工程](/docs/llm-engineering/context-engineering)只取 top-3 就漏了。重排把真正相关的提到 top-3。
+
+<RerankingDemo />
+
+## 双塔 vs Cross-Encoder
+
+**双塔（Bi-Encoder，检索用）** → query 和 doc 分别过 encoder 得到向量，算余弦相似度。doc 向量可离线预算，查询时只算 query 向量 + 近邻搜索，极快。但 query 和 doc 不交互，精度有限。
+
+```
+query → encoder → q_vec ─┐
+                          ├→ cosine(q_vec, d_vec) → 相似度
+doc   → encoder → d_vec ─┘   (doc_vec 离线预算)
+```
+
+**Cross-Encoder（重排用）** → query 和 doc 拼一起输入 encoder，模型内部注意力让两者交互，直接输出相关性分数。精度高但每对 (query, doc) 都要跑一次模型，不能预算，慢。
+
+```
+[CLS] query [SEP] doc [SEP] → encoder → 相关性分数
+```
+
+Cross-Encoder 之所以更准，是因为 query 和 doc 的 token 在模型里能互相 attend——能判断"这个 doc 的某句话到底是不是在回答这个 query 的某点"，而双塔只比较两个整体向量。
+
+## 重排模型
+
+- **Cohere Rerank** → 商业 API，效果领先，易用，按量计费。
+- **bge-reranker-v2-m3** → 开源、多语言、中英文都强，综合最佳之一。
+- **bge-reranker-large** → 中文专精、效果好。
+- **jina-reranker** → 多语言、效果不错。
+- **Cross-Encoder ms-marco 系列** → 经典英文重排模型。
+
+选型和 embedding 类似：商业省事贵、开源免费自部署；按语言选；参考榜单但自己数据验证。
+
+```python
+from sentence_transformers import CrossEncoder
+
+reranker = CrossEncoder("BAAI/bge-reranker-v2-m3")
+pairs = [(query, doc) for doc in candidates]
+scores = reranker.predict(pairs)   # 每对的精确相关性分数
+ranked = [d for _, d in sorted(zip(scores, candidates), reverse=True)]
+```
+
+## 重排策略
+
+**重排多少候选** → 检索召回 top-k（如 50），重排后取 top-n（如 3-5）塞进 prompt。重排 50 个 Cross-Encoder 还能接受，重排几千个就太慢了。
+
+**重排 + 多路融合** → 多路检索召回的候选合并去重后统一重排，比各路分别取 top 再拼更好——重排能在统一尺度下排序。
+
+**级联重排** → 超大规模时两级：先粗排（快模型/双塔）从百万取几百，再精排（Cross-Encoder）从几百取 top-n。
+
+**片段聚合** → 同一文档的多个片段都进了候选时，可按文档聚合（一个文档最多取 1-2 个片段），保证多样性、避免一个文档霸占 top-k。
+
+## 重排的代价
+
+- **延迟** → Cross-Encoder 对每个候选跑一次模型，50 个候选约几百毫秒。实时场景要权衡候选数。
+- **成本** → 自部署要算力，API 按量计费。
+- **不是万能** → 重排只能精排召回的候选，召回阶段漏掉的文档重排救不回来。召回率仍是基础。
+
+## 何时该加重排
+
+- **检索质量已够但仍不够精** → top-k 里有相关文档但排序差，重排提精度。
+- **top-n 取得很少** → 只取 3 个塞 prompt，排序必须准，重排值得。
+- **多路召回** → 融合排序用重排比 RRF 更准。
+
+不该加：库很小（直接暴力检索就准）、实时性要求极高（重排延迟难接受）、检索质量本身差（先修检索，重排救不了召回）。
+
+## 常见误区
+
+- **检索完直接取 top-n** → 检索排序不精，相关文档排在 top-n 外漏掉；重排精排提精度。
+- **重排太多候选** → Cross-Encoder 慢，重排几千个延迟爆炸；重排 20-50 个够。
+- **把重排当召回救星** → 重排只精排召回的候选，召回漏的救不回；先保证召回率。
+- **不重排只用 RRF 融合** → RRF 比单一好但不如重排精确；多路召回后统一重排更准。
+- **重排模型和 embedding 混淆** → 双塔检索快不精、Cross-Encoder 重排精不快；各司其职。
+- **忽视重排延迟** → 实时场景重排 50 个候选几百 ms，要权衡候选数和延迟。
+
+## 实践验收
+
+- [ ] 解释双塔和 Cross-Encoder 的区别（能否交互、速度精度权衡），说明为什么重排更准。
+- [ ] 用检索召回 top-50，再用 Cross-Encoder 重排取 top-5，对比重排前后排序变化。
+- [ ] 说明重排是漏斗关系（检索宽进、重排精排），解释为什么召回率仍是基础。
+- [ ] 实现多路召回 + 统一重排，对比 RRF 融合和重排的精度。
+- [ ] 测重排延迟（候选数 20/50/100），说明实时场景如何权衡。
+
+## 小结
+
+- 检索（双塔）快但精度有限、重排（Cross-Encoder）准但慢；两者漏斗关系：检索宽召回、重排精排序。
+- Cross-Encoder 让 query 和 doc 在模型内交互所以更准，但每对都要跑模型不能预算，只适合小批量。
+- 重排模型：Cohere Rerank（商业）、bge-reranker-v2-m3（开源多语言）；重排 20-50 候选取 top 3-5。
+- 重排救不了召回漏的；库小/实时极高/检索本身差时不该加；多路召回后统一重排比 RRF 更准。
