@@ -7,7 +7,6 @@ const DATA = [
   [5, 6, 7, 8],
   [9, 10, 11, 12],
 ];
-const ROWS = DATA.length;
 const COLS = DATA[0].length;
 
 type Axis = 0 | 1 | null;
@@ -46,30 +45,49 @@ export default function AxisAggregation() {
       <div className="flex flex-wrap gap-2">
         <Seg label="axis=0" active={axis === 0} onClick={() => setAxis(0)} />
         <Seg label="axis=1" active={axis === 1} onClick={() => setAxis(1)} />
-        <Seg label="axis=None" active={axis === null} onClick={() => setAxis(null)} />
+        <Seg
+          label="axis=None"
+          active={axis === null}
+          onClick={() => setAxis(null)}
+        />
         <div className="mx-2 w-px self-stretch bg-fd-border" />
-        <Seg label="mean" active={func === "mean"} onClick={() => setFunc("mean")} />
-        <Seg label="sum" active={func === "sum"} onClick={() => setFunc("sum")} />
-        <Seg label="max" active={func === "max"} onClick={() => setFunc("max")} />
+        <Seg
+          label="mean"
+          active={func === "mean"}
+          onClick={() => setFunc("mean")}
+        />
+        <Seg
+          label="sum"
+          active={func === "sum"}
+          onClick={() => setFunc("sum")}
+        />
+        <Seg
+          label="max"
+          active={func === "max"}
+          onClick={() => setFunc("max")}
+        />
         <div className="mx-2 w-px self-stretch bg-fd-border" />
         <label className="flex items-center gap-1.5 text-xs">
-          <input type="checkbox" checked={keepdims} onChange={(e) => setKeepdims(e.target.checked)} className="accent-blue-500" />
+          <input
+            type="checkbox"
+            checked={keepdims}
+            onChange={(e) => setKeepdims(e.target.checked)}
+            className="accent-blue-500"
+          />
           <span className="text-fd-muted-foreground">keepdims=True</span>
         </label>
       </div>
 
       <div className="mt-4 grid gap-4 sm:grid-cols-[auto_1fr]">
         <div>
-          <div className="mb-1 text-xs text-fd-muted-foreground">输入 shape (3, 4)</div>
+          <div className="mb-1 text-xs text-fd-muted-foreground">
+            输入 shape (3, 4)
+          </div>
           <table className="border-collapse font-mono text-sm">
             <tbody>
               {DATA.map((row, r) => (
-                <tr key={r}>
+                <tr key={row.join("-")}>
                   {row.map((v, c) => {
-                    const highlight =
-                      (axis === 0 && true) || // 整列参与
-                      (axis === 1) ||
-                      axis === null;
                     // 高亮：axis=0 时按列分组（同列同色），axis=1 时按行分组
                     const colGroup = axis === 0 ? c % 2 : 0;
                     const rowGroup = axis === 1 ? r % 2 : 0;
@@ -84,7 +102,12 @@ export default function AxisAggregation() {
                             ? "bg-blue-500/15"
                             : "bg-rose-500/15";
                     return (
-                      <td key={c} className={`border border-fd-border px-3 py-1.5 ${cls}`}>{v}</td>
+                      <td
+                        key={`${row.join("-")}-${v}`}
+                        className={`border border-fd-border px-3 py-1.5 ${cls}`}
+                      >
+                        {v}
+                      </td>
                     );
                   })}
                 </tr>
@@ -99,7 +122,9 @@ export default function AxisAggregation() {
         </div>
 
         <div>
-          <div className="mb-1 text-xs text-fd-muted-foreground">结果 shape {resShape}</div>
+          <div className="mb-1 text-xs text-fd-muted-foreground">
+            结果 shape {resShape}
+          </div>
           <div className="rounded-md bg-fd-muted/40 p-3 font-mono text-sm">
             {axis === null ? (
               <span className="text-emerald-500">{fmt(result as number)}</span>
@@ -107,14 +132,19 @@ export default function AxisAggregation() {
               <div className="flex flex-wrap items-center gap-1">
                 <span className="text-fd-muted-foreground">[</span>
                 {(result as number[]).map((v, i) => (
-                  <span key={i} className="text-emerald-500">{fmt(v)}{i < (result as number[]).length - 1 ? "," : ""}</span>
+                  <span key={`v-${fmt(v)}`} className="text-emerald-500">
+                    {fmt(v)}
+                    {i < (result as number[]).length - 1 ? "," : ""}
+                  </span>
                 ))}
                 <span className="text-fd-muted-foreground">]</span>
               </div>
             ) : (
               <div className="flex flex-col gap-0.5">
-                {(result as number[]).map((v, i) => (
-                  <div key={i} className="text-emerald-500">[{fmt(v)}]</div>
+                {(result as number[]).map((v) => (
+                  <div key={`v-${fmt(v)}`} className="text-emerald-500">
+                    [{fmt(v)}]
+                  </div>
                 ))}
               </div>
             )}
@@ -123,19 +153,28 @@ export default function AxisAggregation() {
       </div>
 
       <pre className="mt-4 overflow-x-auto rounded-md bg-fd-muted/30 p-2 text-xs font-mono">
-{`>>> a.shape          # (3, 4)
+        {`>>> a.shape          # (3, 4)
 >>> a.${func}()       # 标量 ${axis === null ? fmt(result as number) : "(见左)"}
 >>> a.${func}(axis=${axis === null ? "None" : axis})${keepdims ? ", keepdims=True" : ""}   # shape ${resShape}`}
       </pre>
       <p className="mt-3 text-xs text-fd-muted-foreground">
-        <code>axis=k</code> = "把第 k 维折叠掉"。axis=0 塌掉行数（3→消失），axis=1 塌掉列数（4→消失）。
-        勾上 keepdims 看那维保留为 1，结果还能和原数组广播——归一化常用。
+        <code>axis=k</code> = "把第 k 维折叠掉"。axis=0
+        塌掉行数（3→消失），axis=1 塌掉列数（4→消失）。 勾上 keepdims
+        看那维保留为 1，结果还能和原数组广播——归一化常用。
       </p>
     </div>
   );
 }
 
-function Seg({ label, active, onClick }: { label: string; active: boolean; onClick: () => void }) {
+function Seg({
+  label,
+  active,
+  onClick,
+}: {
+  label: string;
+  active: boolean;
+  onClick: () => void;
+}) {
   return (
     <button
       type="button"

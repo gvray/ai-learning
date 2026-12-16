@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 
 const W = 320;
 const H = 320;
@@ -91,7 +91,11 @@ export default function VectorDotProduct() {
   };
 
   const signColor =
-    dot > 0.01 ? "text-emerald-500" : dot < -0.01 ? "text-rose-500" : "text-fd-muted-foreground";
+    dot > 0.01
+      ? "text-emerald-500"
+      : dot < -0.01
+        ? "text-rose-500"
+        : "text-fd-muted-foreground";
 
   return (
     <div className="not-prose my-6 rounded-xl border border-fd-border bg-fd-card p-4">
@@ -112,14 +116,42 @@ export default function VectorDotProduct() {
           const vy = toPx({ x: 0, y: g }).y;
           return (
             <g key={`g-${g}`} className="text-fd-muted-foreground/20">
-              <line x1={vx} y1={0} x2={vx} y2={H} stroke="currentColor" strokeWidth={0.5} />
-              <line x1={0} y1={vy} x2={W} y2={vy} stroke="currentColor" strokeWidth={0.5} />
+              <line
+                x1={vx}
+                y1={0}
+                x2={vx}
+                y2={H}
+                stroke="currentColor"
+                strokeWidth={0.5}
+              />
+              <line
+                x1={0}
+                y1={vy}
+                x2={W}
+                y2={vy}
+                stroke="currentColor"
+                strokeWidth={0.5}
+              />
             </g>
           );
         })}
         {/* 坐标轴 */}
-        <line x1={0} y1={ORIGIN.y} x2={W} y2={ORIGIN.y} className="stroke-fd-border" strokeWidth={1} />
-        <line x1={ORIGIN.x} y1={0} x2={ORIGIN.x} y2={H} className="stroke-fd-border" strokeWidth={1} />
+        <line
+          x1={0}
+          y1={ORIGIN.y}
+          x2={W}
+          y2={ORIGIN.y}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
+        <line
+          x1={ORIGIN.x}
+          y1={0}
+          x2={ORIGIN.x}
+          y2={H}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
 
         {/* 角度弧 */}
         {aLen > 0.01 && bLen > 0.01 && (
@@ -187,14 +219,18 @@ export default function VectorDotProduct() {
       <div className="mt-4 grid gap-2 font-mono text-sm sm:grid-cols-2">
         <Readout label="a" value={`(${a.x}, ${a.y})`} color="text-blue-500" />
         <Readout label="b" value={`(${b.x}, ${b.y})`} color="text-rose-500" />
-        <Readout label="|a| · |b| · cosθ" value={`${aLen.toFixed(2)} · ${bLen.toFixed(2)} · ${cos.toFixed(2)}`} />
+        <Readout
+          label="|a| · |b| · cosθ"
+          value={`${aLen.toFixed(2)} · ${bLen.toFixed(2)} · ${cos.toFixed(2)}`}
+        />
         <Readout label="a · b" value={dot.toFixed(2)} color={signColor} />
         <Readout label="夹角 θ" value={`${angleDeg.toFixed(1)}°`} />
         <Readout label="a 在 b 上投影" value={projLen.toFixed(2)} />
       </div>
       <p className="mt-3 text-xs text-fd-muted-foreground">
-        拖动蓝/红圆点改变两个向量。看 <code>a·b</code> 如何随夹角变：同向为正、垂直归零、反向为负。
-        琥珀色段是 a 在 b 方向上的投影，虚线是投影的"落差"。
+        拖动蓝/红圆点改变两个向量。看 <code>a·b</code>{" "}
+        如何随夹角变：同向为正、垂直归零、反向为负。 琥珀色段是 a 在 b
+        方向上的投影，虚线是投影的"落差"。
       </p>
     </div>
   );
@@ -213,20 +249,51 @@ function VectorArrow({
 }) {
   const angle = Math.atan2(to.y - from.y, to.x - from.x);
   const headLen = 8;
-  const p1 = { x: to.x - headLen * Math.cos(angle - 0.4), y: to.y - headLen * Math.sin(angle - 0.4) };
-  const p2 = { x: to.x - headLen * Math.cos(angle + 0.4), y: to.y - headLen * Math.sin(angle + 0.4) };
+  const p1 = {
+    x: to.x - headLen * Math.cos(angle - 0.4),
+    y: to.y - headLen * Math.sin(angle - 0.4),
+  };
+  const p2 = {
+    x: to.x - headLen * Math.cos(angle + 0.4),
+    y: to.y - headLen * Math.sin(angle + 0.4),
+  };
   return (
     <g className={color}>
-      <line x1={from.x} y1={from.y} x2={to.x} y2={to.y} stroke="currentColor" strokeWidth={2} strokeLinecap="round" />
-      <path d={`M ${to.x} ${to.y} L ${p1.x} ${p1.y} L ${p2.x} ${p2.y} Z`} fill="currentColor" />
-      <text x={to.x + 6} y={to.y - 6} fontSize={11} fill="currentColor" className="font-mono">
+      <line
+        x1={from.x}
+        y1={from.y}
+        x2={to.x}
+        y2={to.y}
+        stroke="currentColor"
+        strokeWidth={2}
+        strokeLinecap="round"
+      />
+      <path
+        d={`M ${to.x} ${to.y} L ${p1.x} ${p1.y} L ${p2.x} ${p2.y} Z`}
+        fill="currentColor"
+      />
+      <text
+        x={to.x + 6}
+        y={to.y - 6}
+        fontSize={11}
+        fill="currentColor"
+        className="font-mono"
+      >
         {label}
       </text>
     </g>
   );
 }
 
-function Readout({ label, value, color }: { label: string; value: string; color?: string }) {
+function Readout({
+  label,
+  value,
+  color,
+}: {
+  label: string;
+  value: string;
+  color?: string;
+}) {
   return (
     <div className="flex items-center justify-between rounded-md bg-fd-muted/40 px-2.5 py-1.5">
       <span className="text-fd-muted-foreground text-xs">{label}</span>

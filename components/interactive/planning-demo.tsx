@@ -8,14 +8,26 @@ const TASK = "分析 CSV 找销量最高的产品并画图";
 
 const REACT_STEPS = [
   { thought: "需要先看 CSV 结构", action: "read_csv", note: "走一步看一步" },
-  { thought: "数据有 product/sales 列，按 product 分组求和", action: "groupby_sum", note: "根据上步结果决定" },
-  { thought: "产品 C 最高(1500)，现在排序确认", action: "sort", note: "逐步探索" },
+  {
+    thought: "数据有 product/sales 列，按 product 分组求和",
+    action: "groupby_sum",
+    note: "根据上步结果决定",
+  },
+  {
+    thought: "产品 C 最高(1500)，现在排序确认",
+    action: "sort",
+    note: "逐步探索",
+  },
   { thought: "确认产品 C 最高，画图", action: "plot_bar", note: "" },
   { thought: "图已生成，给答案", action: "✓ 完成", note: "5 步完成" },
 ];
 
 const PLAN_STEPS = [
-  { phase: "规划", thought: "先制定完整计划", plan: ["读CSV", "分组聚合", "排序", "画图", "写结论"] },
+  {
+    phase: "规划",
+    thought: "先制定完整计划",
+    plan: ["读CSV", "分组聚合", "排序", "画图", "写结论"],
+  },
   { phase: "执行1", thought: "按计划读 CSV", action: "read_csv" },
   { phase: "执行2", thought: "分组聚合", action: "groupby_sum" },
   { phase: "执行3", thought: "排序", action: "sort" },
@@ -52,16 +64,26 @@ export default function PlanningDemo() {
       {mode === "react" ? (
         <div className="space-y-1.5">
           {REACT_STEPS.map((s, i) => (
-            <div key={i} className="flex items-start gap-2 rounded-md bg-fd-muted/30 px-2.5 py-1.5">
-              <span className="mt-0.5 w-5 shrink-0 text-right text-[10px] text-fd-muted-foreground">{i + 1}</span>
+            <div
+              key={s.action}
+              className="flex items-start gap-2 rounded-md bg-fd-muted/30 px-2.5 py-1.5"
+            >
+              <span className="mt-0.5 w-5 shrink-0 text-right text-[10px] text-fd-muted-foreground">
+                {i + 1}
+              </span>
               <div className="flex-1">
                 <div className="text-xs text-fd-foreground">
-                  <span className="text-blue-500">想：</span>{s.thought}
+                  <span className="text-blue-500">想：</span>
+                  {s.thought}
                 </div>
                 <div className="mt-0.5 text-[11px]">
                   <span className="text-emerald-500">做：</span>
                   <code className="text-fd-foreground">{s.action}</code>
-                  {s.note && <span className="ml-2 text-fd-muted-foreground">← {s.note}</span>}
+                  {s.note && (
+                    <span className="ml-2 text-fd-muted-foreground">
+                      ← {s.note}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -74,10 +96,15 @@ export default function PlanningDemo() {
         <div className="space-y-1.5">
           {/* 规划阶段 */}
           <div className="rounded-md border border-violet-500/40 bg-violet-500/5 px-2.5 py-1.5">
-            <div className="text-xs font-medium text-violet-600 dark:text-violet-400">📋 规划阶段（一次 LLM 调用）</div>
+            <div className="text-xs font-medium text-violet-600 dark:text-violet-400">
+              📋 规划阶段（一次 LLM 调用）
+            </div>
             <div className="mt-1 flex flex-wrap gap-1">
-              {PLAN_STEPS[0].plan!.map((p, i) => (
-                <span key={i} className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-600 dark:text-violet-400">
+              {PLAN_STEPS[0].plan?.map((p, i) => (
+                <span
+                  key={p}
+                  className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-600 dark:text-violet-400"
+                >
                   {i + 1}. {p}
                 </span>
               ))}
@@ -85,11 +112,18 @@ export default function PlanningDemo() {
           </div>
           {/* 执行阶段 */}
           {PLAN_STEPS.slice(1).map((s, i) => (
-            <div key={i} className="flex items-start gap-2 rounded-md bg-fd-muted/30 px-2.5 py-1.5">
-              <span className="mt-0.5 w-5 shrink-0 text-right text-[10px] text-fd-muted-foreground">{i + 1}</span>
+            <div
+              key={s.phase}
+              className="flex items-start gap-2 rounded-md bg-fd-muted/30 px-2.5 py-1.5"
+            >
+              <span className="mt-0.5 w-5 shrink-0 text-right text-[10px] text-fd-muted-foreground">
+                {i + 1}
+              </span>
               <div className="flex-1 text-xs text-fd-foreground">
                 {s.thought}
-                {s.action && <code className="ml-2 text-fd-foreground">{s.action}</code>}
+                {s.action && (
+                  <code className="ml-2 text-fd-foreground">{s.action}</code>
+                )}
               </div>
             </div>
           ))}
@@ -100,8 +134,9 @@ export default function PlanningDemo() {
       )}
 
       <p className="mt-3 text-xs text-fd-muted-foreground">
-        ReAct 灵活（每步调整）但缺全局观；Plan-and-Execute 有全局方向但需重新规划应对意外。
-        多数生产 Agent 用 Plan + 按需重新规划——先定路线，遇偏才调整。
+        ReAct 灵活（每步调整）但缺全局观；Plan-and-Execute
+        有全局方向但需重新规划应对意外。 多数生产 Agent 用 Plan +
+        按需重新规划——先定路线，遇偏才调整。
       </p>
     </div>
   );

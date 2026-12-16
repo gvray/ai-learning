@@ -34,10 +34,24 @@ const PARTS = [
   },
 ] as const;
 
-const ALL_COVERS: string[] = ["专业视角", "语气基调", "明确目标", "输出范围", "受众适配", "背景约束", "结构化", "长度约束"];
+const ALL_COVERS: string[] = [
+  "专业视角",
+  "语气基调",
+  "明确目标",
+  "输出范围",
+  "受众适配",
+  "背景约束",
+  "结构化",
+  "长度约束",
+];
 
 export default function PromptingInteraction() {
-  const [on, setOn] = useState<Record<string, boolean>>({ role: true, task: true, context: false, format: false });
+  const [on, setOn] = useState<Record<string, boolean>>({
+    role: true,
+    task: true,
+    context: false,
+    format: false,
+  });
 
   function toggle(k: string) {
     setOn((s) => ({ ...s, [k]: !s[k] }));
@@ -56,7 +70,9 @@ export default function PromptingInteraction() {
             type="button"
             onClick={() => toggle(p.key)}
             className={`rounded-md px-3 py-1 text-xs transition ${
-              on[p.key] ? "text-white" : "border border-fd-border text-fd-muted-foreground hover:bg-fd-muted"
+              on[p.key]
+                ? "text-white"
+                : "border border-fd-border text-fd-muted-foreground hover:bg-fd-muted"
             }`}
             style={on[p.key] ? { backgroundColor: p.color } : undefined}
           >
@@ -67,18 +83,30 @@ export default function PromptingInteraction() {
       </div>
 
       <div className="rounded-lg border border-fd-border bg-fd-muted/40 p-3">
-        <div className="mb-2 text-xs font-medium text-fd-muted-foreground">组装后的 Prompt</div>
+        <div className="mb-2 text-xs font-medium text-fd-muted-foreground">
+          组装后的 Prompt
+        </div>
         <pre className="whitespace-pre-wrap font-mono text-xs leading-relaxed text-fd-foreground">
-{activeParts.length === 0
-  ? "（未选择任何部分 — 模型只能靠猜你要什么）"
-  : activeParts.map((p) => `[${p.label}]\n${p.text}`).join("\n\n")}
+          {activeParts.length === 0
+            ? "（未选择任何部分 — 模型只能靠猜你要什么）"
+            : activeParts.map((p) => `[${p.label}]\n${p.text}`).join("\n\n")}
         </pre>
       </div>
 
       <div className="mt-3">
         <div className="mb-1.5 flex items-center justify-between text-xs">
-          <span className="text-fd-muted-foreground">输出质量预估（结构完整度）</span>
-          <span className={score >= 75 ? "text-emerald-500" : score >= 50 ? "text-amber-500" : "text-rose-500"}>
+          <span className="text-fd-muted-foreground">
+            输出质量预估（结构完整度）
+          </span>
+          <span
+            className={
+              score >= 75
+                ? "text-emerald-500"
+                : score >= 50
+                  ? "text-amber-500"
+                  : "text-rose-500"
+            }
+          >
             {score}%
           </span>
         </div>
@@ -87,7 +115,8 @@ export default function PromptingInteraction() {
             className="h-full rounded-full transition-all"
             style={{
               width: `${score}%`,
-              backgroundColor: score >= 75 ? "#10b981" : score >= 50 ? "#f59e0b" : "#f43f5e",
+              backgroundColor:
+                score >= 75 ? "#10b981" : score >= 50 ? "#f59e0b" : "#f43f5e",
             }}
           />
         </div>
@@ -96,7 +125,9 @@ export default function PromptingInteraction() {
             <span
               key={c}
               className={`rounded px-1.5 py-0.5 text-[10px] ${
-                covered.has(c) ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" : "bg-fd-muted text-fd-muted-foreground"
+                covered.has(c)
+                  ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                  : "bg-fd-muted text-fd-muted-foreground"
               }`}
             >
               {covered.has(c) ? "✓ " : ""}

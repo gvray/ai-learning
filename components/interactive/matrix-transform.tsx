@@ -6,7 +6,6 @@ const W = 320;
 const H = 320;
 const ORIGIN = { x: W / 2, y: H / 2 };
 const UNIT = 26;
-const MAX = 6;
 
 type Mat = { a: number; b: number; c: number; d: number };
 
@@ -72,24 +71,67 @@ export default function MatrixTransform() {
 
   return (
     <div className="not-prose my-6 rounded-xl border border-fd-border bg-fd-card p-4">
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label="矩阵线性变换可视化">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="w-full"
+        role="img"
+        aria-label="矩阵线性变换可视化"
+      >
         {/* 原始网格 */}
         <g className="text-fd-muted-foreground/15">
           {baseLines.map((l) => (
-            <line key={l.key} x1={l.x1} y1={l.y1} x2={l.x2} y2={l.y2} stroke="currentColor" strokeWidth={0.5} />
+            <line
+              key={l.key}
+              x1={l.x1}
+              y1={l.y1}
+              x2={l.x2}
+              y2={l.y2}
+              stroke="currentColor"
+              strokeWidth={0.5}
+            />
           ))}
         </g>
         {/* 坐标轴 */}
-        <line x1={0} y1={ORIGIN.y} x2={W} y2={ORIGIN.y} className="stroke-fd-border" strokeWidth={1} />
-        <line x1={ORIGIN.x} y1={0} x2={ORIGIN.x} y2={H} className="stroke-fd-border" strokeWidth={1} />
+        <line
+          x1={0}
+          y1={ORIGIN.y}
+          x2={W}
+          y2={ORIGIN.y}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
+        <line
+          x1={ORIGIN.x}
+          y1={0}
+          x2={ORIGIN.x}
+          y2={H}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
 
         {/* 变换后网格 */}
         <g className="text-blue-500/30">
           {iLines.map((l) => (
-            <line key={l.key} x1={l.x1} y1={l.y1} x2={l.x2} y2={l.y2} stroke="currentColor" strokeWidth={0.7} />
+            <line
+              key={l.key}
+              x1={l.x1}
+              y1={l.y1}
+              x2={l.x2}
+              y2={l.y2}
+              stroke="currentColor"
+              strokeWidth={0.7}
+            />
           ))}
           {jLines.map((l) => (
-            <line key={l.key} x1={l.x1} y1={l.y1} x2={l.x2} y2={l.y2} stroke="currentColor" strokeWidth={0.7} />
+            <line
+              key={l.key}
+              x1={l.x1}
+              y1={l.y1}
+              x2={l.x2}
+              y2={l.y2}
+              stroke="currentColor"
+              strokeWidth={0.7}
+            />
           ))}
         </g>
 
@@ -102,16 +144,40 @@ export default function MatrixTransform() {
       </svg>
 
       <div className="mt-4 grid gap-3 sm:grid-cols-2">
-        <Slider label="a (î 的 x)" value={m.a} onChange={set("a")} color="text-blue-500" />
-        <Slider label="c (î 的 y)" value={m.c} onChange={set("c")} color="text-blue-500" />
-        <Slider label="b (ĵ 的 x)" value={m.b} onChange={set("b")} color="text-rose-500" />
-        <Slider label="d (ĵ 的 y)" value={m.d} onChange={set("d")} color="text-rose-500" />
+        <Slider
+          label="a (î 的 x)"
+          value={m.a}
+          onChange={set("a")}
+          color="text-blue-500"
+        />
+        <Slider
+          label="c (î 的 y)"
+          value={m.c}
+          onChange={set("c")}
+          color="text-blue-500"
+        />
+        <Slider
+          label="b (ĵ 的 x)"
+          value={m.b}
+          onChange={set("b")}
+          color="text-rose-500"
+        />
+        <Slider
+          label="d (ĵ 的 y)"
+          value={m.d}
+          onChange={set("d")}
+          color="text-rose-500"
+        />
       </div>
 
       <div className="mt-3 flex flex-wrap items-center gap-2 font-mono text-sm">
         <div className="rounded-md bg-fd-muted/40 px-2.5 py-1.5">
-          <span className="text-fd-muted-foreground text-xs">det = ad−bc = </span>
-          <span className={singular ? "text-rose-500" : "text-fd-foreground"}>{det.toFixed(2)}</span>
+          <span className="text-fd-muted-foreground text-xs">
+            det = ad−bc ={" "}
+          </span>
+          <span className={singular ? "text-rose-500" : "text-fd-foreground"}>
+            {det.toFixed(2)}
+          </span>
         </div>
         {singular && (
           <span className="text-xs text-rose-500">
@@ -133,8 +199,10 @@ export default function MatrixTransform() {
         ))}
       </div>
       <p className="mt-3 text-xs text-fd-muted-foreground">
-        矩阵两列就是基向量 <code>î</code>、<code>ĵ</code> 变换后的落点。拖滑块看网格如何被拉伸/旋转/剪切；
-        把某一行调成另一行的倍数，det 归零——空间塌成一条线或一个点，这就是"不可逆"。
+        矩阵两列就是基向量 <code>î</code>、<code>ĵ</code>{" "}
+        变换后的落点。拖滑块看网格如何被拉伸/旋转/剪切；
+        把某一行调成另一行的倍数，det
+        归零——空间塌成一条线或一个点，这就是"不可逆"。
       </p>
     </div>
   );
@@ -183,13 +251,36 @@ function Arrow({
 }) {
   const angle = Math.atan2(to.y - from.y, to.x - from.x);
   const headLen = 8;
-  const p1 = { x: to.x - headLen * Math.cos(angle - 0.4), y: to.y - headLen * Math.sin(angle - 0.4) };
-  const p2 = { x: to.x - headLen * Math.cos(angle + 0.4), y: to.y - headLen * Math.sin(angle + 0.4) };
+  const p1 = {
+    x: to.x - headLen * Math.cos(angle - 0.4),
+    y: to.y - headLen * Math.sin(angle - 0.4),
+  };
+  const p2 = {
+    x: to.x - headLen * Math.cos(angle + 0.4),
+    y: to.y - headLen * Math.sin(angle + 0.4),
+  };
   return (
     <g style={{ color }}>
-      <line x1={from.x} y1={from.y} x2={to.x} y2={to.y} stroke={color} strokeWidth={2} strokeLinecap="round" />
-      <path d={`M ${to.x} ${to.y} L ${p1.x} ${p1.y} L ${p2.x} ${p2.y} Z`} fill={color} />
-      <text x={to.x + 6} y={to.y - 6} fontSize={11} fill={color} className="font-mono">
+      <line
+        x1={from.x}
+        y1={from.y}
+        x2={to.x}
+        y2={to.y}
+        stroke={color}
+        strokeWidth={2}
+        strokeLinecap="round"
+      />
+      <path
+        d={`M ${to.x} ${to.y} L ${p1.x} ${p1.y} L ${p2.x} ${p2.y} Z`}
+        fill={color}
+      />
+      <text
+        x={to.x + 6}
+        y={to.y - 6}
+        fontSize={11}
+        fill={color}
+        className="font-mono"
+      >
         {label}
       </text>
     </g>

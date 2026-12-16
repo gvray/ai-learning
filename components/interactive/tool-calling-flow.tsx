@@ -53,11 +53,15 @@ const H = 120;
 export default function ToolCallingFlow() {
   const [step, setStep] = useState(0);
   const current = STEPS[step];
-  const nodeOf = (actor: string) => NODES.find((n) => n.label === actor)!;
 
   return (
     <div className="not-prose my-6 rounded-xl border border-fd-border bg-fd-card p-4">
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label="工具调用流程">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="w-full"
+        role="img"
+        aria-label="工具调用流程"
+      >
         {/* 节点 */}
         {NODES.map((n) => {
           const active = n.label === current.actor;
@@ -72,7 +76,13 @@ export default function ToolCallingFlow() {
                 fill={active ? current.color : "var(--fd-muted)"}
                 fillOpacity={active ? 0.18 : 1}
               />
-              <text x={n.x} y={49} fontSize={11} textAnchor="middle" className="fill-fd-foreground font-medium">
+              <text
+                x={n.x}
+                y={49}
+                fontSize={11}
+                textAnchor="middle"
+                className="fill-fd-foreground font-medium"
+              >
                 {n.label}
               </text>
             </g>
@@ -80,22 +90,58 @@ export default function ToolCallingFlow() {
         })}
 
         {/* 连线 */}
-        <line x1={62} y1={45} x2={138} y2={45} className="stroke-fd-border" strokeWidth={1} />
-        <line x1={182} y1={45} x2={258} y2={45} className="stroke-fd-border" strokeWidth={1} />
+        <line
+          x1={62}
+          y1={45}
+          x2={138}
+          y2={45}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
+        <line
+          x1={182}
+          y1={45}
+          x2={258}
+          y2={45}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
 
         {/* 当前消息气泡 */}
         <g>
-          <rect x={20} y={80} width={W - 40} height={30} rx={6} fill={current.color} fillOpacity={0.12} />
-          <text x={W / 2} y={99} fontSize={10} textAnchor="middle" className="fill-fd-foreground font-mono">
-            {current.msg.length > 42 ? current.msg.slice(0, 40) + "…" : current.msg}
+          <rect
+            x={20}
+            y={80}
+            width={W - 40}
+            height={30}
+            rx={6}
+            fill={current.color}
+            fillOpacity={0.12}
+          />
+          <text
+            x={W / 2}
+            y={99}
+            fontSize={10}
+            textAnchor="middle"
+            className="fill-fd-foreground font-mono"
+          >
+            {current.msg.length > 42
+              ? `${current.msg.slice(0, 40)}…`
+              : current.msg}
           </text>
         </g>
       </svg>
 
       <div className="mt-2 rounded-md bg-fd-muted/40 px-3 py-2">
-        <div className="text-sm font-semibold" style={{ color: current.color }}>{current.title}</div>
-        <div className="mt-0.5 text-xs text-fd-muted-foreground">{current.desc}</div>
-        <code className="mt-1 block text-[11px] text-fd-foreground">{current.msg}</code>
+        <div className="text-sm font-semibold" style={{ color: current.color }}>
+          {current.title}
+        </div>
+        <div className="mt-0.5 text-xs text-fd-muted-foreground">
+          {current.desc}
+        </div>
+        <code className="mt-1 block text-[11px] text-fd-foreground">
+          {current.msg}
+        </code>
       </div>
 
       <div className="mt-3 flex items-center gap-2">
@@ -122,7 +168,9 @@ export default function ToolCallingFlow() {
         >
           重置
         </button>
-        <span className="text-xs text-fd-muted-foreground">{step + 1} / {STEPS.length}</span>
+        <span className="text-xs text-fd-muted-foreground">
+          {step + 1} / {STEPS.length}
+        </span>
       </div>
 
       <p className="mt-3 text-xs text-fd-muted-foreground">

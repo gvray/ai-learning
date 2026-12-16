@@ -6,8 +6,23 @@ const W = 360;
 const H = 240;
 
 // 模拟 next-token 的 logits 分布，展示 temperature / top-k / top-p 如何改变采样分布
-const RAW_LOGITS = [2.1, 1.8, 1.5, 1.1, 0.7, 0.4, 0.1, -0.2, -0.5, -0.8, -1.1, -1.5];
-const TOKENS = ["好", "的", "啊", "呢", "吧", "了", "呀", "哦", "嘛", "哈", "嗯", "嘿"];
+const RAW_LOGITS = [
+  2.1, 1.8, 1.5, 1.1, 0.7, 0.4, 0.1, -0.2, -0.5, -0.8, -1.1, -1.5,
+];
+const TOKENS = [
+  "好",
+  "的",
+  "啊",
+  "呢",
+  "吧",
+  "了",
+  "呀",
+  "哦",
+  "嘛",
+  "哈",
+  "嗯",
+  "嘿",
+];
 
 function softmax(z: number[]) {
   const m = Math.max(...z);
@@ -47,39 +62,95 @@ export default function SamplingVisualizer() {
     return { probs: finalP, mask: m };
   }, [temperature, topP, mode]);
 
-  const maxP = Math.max(...probs);
-
   return (
     <div className="not-prose my-6 rounded-xl border border-fd-border bg-fd-card p-4">
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label="采样策略可视化">
-        <line x1={0} y1={toY(0)} x2={W} y2={toY(0)} className="stroke-fd-border" strokeWidth={1} />
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="w-full"
+        role="img"
+        aria-label="采样策略可视化"
+      >
+        <line
+          x1={0}
+          y1={toY(0)}
+          x2={W}
+          y2={toY(0)}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
         {probs.map((p, i) => (
-          <g key={i}>
-            <rect x={toX(i, probs.length) - 11} y={toY(p)} width={22} height={Math.max(0, toY(0) - toY(p))} rx={2}
+          <g key={TOKENS[i]}>
+            <rect
+              x={toX(i, probs.length) - 11}
+              y={toY(p)}
+              width={22}
+              height={Math.max(0, toY(0) - toY(p))}
+              rx={2}
               fill={mask[i] ? "#3b82f6" : "var(--fd-muted)"}
-              opacity={mask[i] ? 0.9 : 0.3} />
-            <text x={toX(i, probs.length)} y={toY(0) + 13} fontSize={10} className="fill-fd-muted-foreground" textAnchor="middle">{TOKENS[i]}</text>
+              opacity={mask[i] ? 0.9 : 0.3}
+            />
+            <text
+              x={toX(i, probs.length)}
+              y={toY(0) + 13}
+              fontSize={10}
+              className="fill-fd-muted-foreground"
+              textAnchor="middle"
+            >
+              {TOKENS[i]}
+            </text>
           </g>
         ))}
       </svg>
 
       <div className="mt-3 flex items-center gap-2">
-        <button type="button" onClick={() => setMode("temperature")} className={`rounded-md px-2.5 py-1 text-xs ${mode === "temperature" ? "bg-blue-500 text-white" : "border border-fd-border hover:bg-fd-muted"}`}>Temperature</button>
-        <button type="button" onClick={() => setMode("topp")} className={`rounded-md px-2.5 py-1 text-xs ${mode === "topp" ? "bg-blue-500 text-white" : "border border-fd-border hover:bg-fd-muted"}`}>Top-p</button>
+        <button
+          type="button"
+          onClick={() => setMode("temperature")}
+          className={`rounded-md px-2.5 py-1 text-xs ${mode === "temperature" ? "bg-blue-500 text-white" : "border border-fd-border hover:bg-fd-muted"}`}
+        >
+          Temperature
+        </button>
+        <button
+          type="button"
+          onClick={() => setMode("topp")}
+          className={`rounded-md px-2.5 py-1 text-xs ${mode === "topp" ? "bg-blue-500 text-white" : "border border-fd-border hover:bg-fd-muted"}`}
+        >
+          Top-p
+        </button>
       </div>
 
       <div className="mt-3 space-y-2">
         {mode === "temperature" ? (
           <div className="flex items-center gap-2 text-xs">
             <span className="w-24 text-fd-muted-foreground">temperature</span>
-            <input type="range" min={0.1} max={2} step={0.1} value={temperature} onChange={(e) => setTemperature(Number(e.target.value))} className="flex-1 accent-blue-500" />
-            <code className="w-12 text-right text-fd-foreground">{temperature.toFixed(1)}</code>
+            <input
+              type="range"
+              min={0.1}
+              max={2}
+              step={0.1}
+              value={temperature}
+              onChange={(e) => setTemperature(Number(e.target.value))}
+              className="flex-1 accent-blue-500"
+            />
+            <code className="w-12 text-right text-fd-foreground">
+              {temperature.toFixed(1)}
+            </code>
           </div>
         ) : (
           <div className="flex items-center gap-2 text-xs">
             <span className="w-24 text-fd-muted-foreground">top-p</span>
-            <input type="range" min={0.1} max={1} step={0.05} value={topP} onChange={(e) => setTopP(Number(e.target.value))} className="flex-1 accent-blue-500" />
-            <code className="w-12 text-right text-fd-foreground">{topP.toFixed(2)}</code>
+            <input
+              type="range"
+              min={0.1}
+              max={1}
+              step={0.05}
+              value={topP}
+              onChange={(e) => setTopP(Number(e.target.value))}
+              className="flex-1 accent-blue-500"
+            />
+            <code className="w-12 text-right text-fd-foreground">
+              {topP.toFixed(2)}
+            </code>
           </div>
         )}
       </div>

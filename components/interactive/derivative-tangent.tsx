@@ -56,28 +56,70 @@ export default function DerivativeTangent() {
 
   return (
     <div className="not-prose my-6 rounded-xl border border-fd-border bg-fd-card p-4">
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label="导数=切线斜率可视化">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="w-full"
+        role="img"
+        aria-label="导数=切线斜率可视化"
+      >
         {/* 网格 */}
         {Array.from({ length: 13 }, (_, i) => {
           const gx = X_MIN + i * 0.5;
           const px = toPx(gx, 0).x;
           return (
-            <line key={`gx-${i}`} x1={px} y1={0} x2={px} y2={H} className="text-fd-muted-foreground/15" stroke="currentColor" strokeWidth={0.5} />
+            <line
+              key={`gx-${gx.toFixed(1)}`}
+              x1={px}
+              y1={0}
+              x2={px}
+              y2={H}
+              className="text-fd-muted-foreground/15"
+              stroke="currentColor"
+              strokeWidth={0.5}
+            />
           );
         })}
         {Array.from({ length: 11 }, (_, i) => {
           const gy = Y_MIN + i;
           const py = toPx(0, gy).y;
           return (
-            <line key={`gy-${i}`} x1={0} y1={py} x2={W} y2={py} className="text-fd-muted-foreground/15" stroke="currentColor" strokeWidth={0.5} />
+            <line
+              key={`gy-${gy.toFixed(1)}`}
+              x1={0}
+              y1={py}
+              x2={W}
+              y2={py}
+              className="text-fd-muted-foreground/15"
+              stroke="currentColor"
+              strokeWidth={0.5}
+            />
           );
         })}
         {/* 轴 */}
-        <line x1={0} y1={xAxisY} x2={W} y2={xAxisY} className="stroke-fd-border" strokeWidth={1} />
-        <line x1={o.x} y1={0} x2={o.x} y2={H} className="stroke-fd-border" strokeWidth={1} />
+        <line
+          x1={0}
+          y1={xAxisY}
+          x2={W}
+          y2={xAxisY}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
+        <line
+          x1={o.x}
+          y1={0}
+          x2={o.x}
+          y2={H}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
 
         {/* 曲线 */}
-        <path d={curvePath} fill="none" className="stroke-blue-500" strokeWidth={2.2} />
+        <path
+          d={curvePath}
+          fill="none"
+          className="stroke-blue-500"
+          strokeWidth={2.2}
+        />
 
         {/* 切线 */}
         <line
@@ -92,12 +134,39 @@ export default function DerivativeTangent() {
 
         {/* 斜率三角形 */}
         <g className="text-rose-500/70">
-          <line x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke="currentColor" strokeWidth={1} />
-          <line x1={b.x} y1={b.y} x2={c.x} y2={c.y} stroke="currentColor" strokeWidth={1} />
-          <text x={(a.x + b.x) / 2} y={b.y + 11} fontSize={9} fill="currentColor" textAnchor="middle" className="font-mono">
+          <line
+            x1={a.x}
+            y1={a.y}
+            x2={b.x}
+            y2={b.y}
+            stroke="currentColor"
+            strokeWidth={1}
+          />
+          <line
+            x1={b.x}
+            y1={b.y}
+            x2={c.x}
+            y2={c.y}
+            stroke="currentColor"
+            strokeWidth={1}
+          />
+          <text
+            x={(a.x + b.x) / 2}
+            y={b.y + 11}
+            fontSize={9}
+            fill="currentColor"
+            textAnchor="middle"
+            className="font-mono"
+          >
             Δx
           </text>
-          <text x={b.x + 4} y={(b.y + c.y) / 2 + 3} fontSize={9} fill="currentColor" className="font-mono">
+          <text
+            x={b.x + 4}
+            y={(b.y + c.y) / 2 + 3}
+            fontSize={9}
+            fill="currentColor"
+            className="font-mono"
+          >
             Δy={triDy.toFixed(2)}
           </text>
         </g>
@@ -109,7 +178,17 @@ export default function DerivativeTangent() {
       <div className="mt-4 grid gap-2 font-mono text-sm sm:grid-cols-3">
         <Readout label="x" value={x.toFixed(2)} />
         <Readout label="f(x) = x²" value={y.toFixed(2)} />
-        <Readout label="f'(x) = 2x" value={slope.toFixed(2)} color={slope > 0 ? "text-emerald-500" : slope < 0 ? "text-rose-500" : "text-fd-muted-foreground"} />
+        <Readout
+          label="f'(x) = 2x"
+          value={slope.toFixed(2)}
+          color={
+            slope > 0
+              ? "text-emerald-500"
+              : slope < 0
+                ? "text-rose-500"
+                : "text-fd-muted-foreground"
+          }
+        />
       </div>
 
       <div className="mt-3 space-y-1">
@@ -128,14 +207,24 @@ export default function DerivativeTangent() {
         />
       </div>
       <p className="mt-3 text-xs text-fd-muted-foreground">
-        红色虚线是 <code>x</code> 处的切线，其斜率 = 导数 <code>f'(x)=2x</code>。
-        拖到 x=0 看斜率归零（极值点）；左侧斜率为负（函数下降），右侧为正（上升）。Δy/Δx 即斜率的几何定义。
+        红色虚线是 <code>x</code> 处的切线，其斜率 = 导数 <code>f'(x)=2x</code>
+        。 拖到 x=0
+        看斜率归零（极值点）；左侧斜率为负（函数下降），右侧为正（上升）。Δy/Δx
+        即斜率的几何定义。
       </p>
     </div>
   );
 }
 
-function Readout({ label, value, color }: { label: string; value: string; color?: string }) {
+function Readout({
+  label,
+  value,
+  color,
+}: {
+  label: string;
+  value: string;
+  color?: string;
+}) {
   return (
     <div className="flex items-center justify-between rounded-md bg-fd-muted/40 px-2.5 py-1.5">
       <span className="text-fd-muted-foreground text-xs">{label}</span>

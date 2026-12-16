@@ -35,7 +35,7 @@ export default function EmbeddingSimilarity() {
       .sort((a, b) => a.dist - b.dist);
   }, [selected]);
 
-  function toPx(v: number, max: number, size: number) {
+  function toPx(v: number, _max: number, size: number) {
     return v * (size - 40) + 20;
   }
 
@@ -43,7 +43,12 @@ export default function EmbeddingSimilarity() {
     <div className="not-prose my-6 rounded-xl border border-fd-border bg-fd-card p-4">
       <div className="grid gap-3 sm:grid-cols-2">
         <div>
-          <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label="语义空间">
+          <svg
+            viewBox={`0 0 ${W} ${H}`}
+            className="w-full"
+            role="img"
+            aria-label="语义空间"
+          >
             {/* 连线到最相似的 */}
             {similarities.slice(0, 3).map((w) => (
               <line
@@ -64,7 +69,15 @@ export default function EmbeddingSimilarity() {
               const rank = similarities.findIndex((s) => s.idx === i);
               const isTop = rank >= 0 && rank < 3;
               return (
-                <g key={i} className="cursor-pointer" onClick={() => setSelected(i)}>
+                // biome-ignore lint/a11y/useSemanticElements: SVG group acts as button
+                <g
+                  key={w.word}
+                  role="button"
+                  tabIndex={-1}
+                  className="cursor-pointer"
+                  onClick={() => setSelected(i)}
+                  aria-label={w.word}
+                >
                   <circle
                     cx={toPx(w.x, 1, W)}
                     cy={toPx(w.y, 1, H)}
@@ -76,7 +89,9 @@ export default function EmbeddingSimilarity() {
                     x={toPx(w.x, 1, W) + 10}
                     y={toPx(w.y, 1, H) + 3}
                     fontSize={10}
-                    className={isSel ? "fill-blue-500 font-bold" : "fill-fd-foreground"}
+                    className={
+                      isSel ? "fill-blue-500 font-bold" : "fill-fd-foreground"
+                    }
                   >
                     {w.word}
                   </text>
@@ -84,7 +99,9 @@ export default function EmbeddingSimilarity() {
               );
             })}
           </svg>
-          <div className="text-center text-[10px] text-fd-muted-foreground">2D 语义空间（点击词点）</div>
+          <div className="text-center text-[10px] text-fd-muted-foreground">
+            2D 语义空间（点击词点）
+          </div>
         </div>
 
         <div>
@@ -94,8 +111,12 @@ export default function EmbeddingSimilarity() {
           <div className="space-y-1">
             {similarities.map((w, rank) => (
               <div key={w.idx} className="flex items-center gap-2">
-                <span className="w-5 text-right text-[10px] text-fd-muted-foreground">{rank + 1}</span>
-                <span className="w-14 text-xs text-fd-foreground">{w.word}</span>
+                <span className="w-5 text-right text-[10px] text-fd-muted-foreground">
+                  {rank + 1}
+                </span>
+                <span className="w-14 text-xs text-fd-foreground">
+                  {w.word}
+                </span>
                 <div className="h-3 flex-1 overflow-hidden rounded bg-fd-muted">
                   <div
                     className="h-full rounded transition-all"
@@ -116,7 +137,8 @@ export default function EmbeddingSimilarity() {
 
       <p className="mt-3 text-xs text-fd-muted-foreground">
         点击「退货」：语义相近的「退款」「售后」「return」排名靠前（蓝色），即使字面不同。
-        「天气」系列语义无关，相似度低。这就是 embedding 绕开字面匹配做语义检索的原理。
+        「天气」系列语义无关，相似度低。这就是 embedding
+        绕开字面匹配做语义检索的原理。
       </p>
     </div>
   );

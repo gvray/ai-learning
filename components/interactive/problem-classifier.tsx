@@ -96,7 +96,11 @@ export default function ProblemClassifier() {
               ? "基本掌握，错题看解析里的标签类型判断。"
               : "重点复习：连续值→回归、离散类别→分类、无标签→聚类。评分等级是分类不是回归是常见坑。"}
         </p>
-        <button type="button" onClick={reset} className="mt-4 rounded-md bg-fd-primary px-3 py-1.5 text-sm text-fd-primary-foreground hover:opacity-90">
+        <button
+          type="button"
+          onClick={reset}
+          className="mt-4 rounded-md bg-fd-primary px-3 py-1.5 text-sm text-fd-primary-foreground hover:opacity-90"
+        >
           重新开始
         </button>
       </div>
@@ -106,13 +110,13 @@ export default function ProblemClassifier() {
   return (
     <div className="not-prose my-6 rounded-xl border border-fd-border bg-fd-card p-4">
       <div className="mb-3 flex items-center justify-between text-xs text-fd-muted-foreground">
-        <span>第 {idx + 1} / {QUESTIONS.length} 题</span>
+        <span>
+          第 {idx + 1} / {QUESTIONS.length} 题
+        </span>
         <span>当前得分 {score}</span>
       </div>
 
-      <div className="rounded-md bg-fd-muted/40 p-3 text-sm">
-        {q.text}
-      </div>
+      <div className="rounded-md bg-fd-muted/40 p-3 text-sm">{q.text}</div>
 
       <div className="mt-3 grid gap-2 sm:grid-cols-3">
         {OPTIONS.map((o) => {
@@ -140,11 +144,19 @@ export default function ProblemClassifier() {
 
       {picked && (
         <div className="mt-3 rounded-md bg-fd-muted/30 p-3 text-sm">
-          <div className={picked === q.answer ? "text-emerald-500" : "text-rose-500"}>
+          <div
+            className={
+              picked === q.answer ? "text-emerald-500" : "text-rose-500"
+            }
+          >
             {picked === q.answer ? "✓ 正确" : "✗ 再想想"}
           </div>
           <p className="mt-1 text-fd-muted-foreground">{q.why}</p>
-          <button type="button" onClick={next} className="mt-3 rounded-md bg-fd-primary px-3 py-1.5 text-sm text-fd-primary-foreground hover:opacity-90">
+          <button
+            type="button"
+            onClick={next}
+            className="mt-3 rounded-md bg-fd-primary px-3 py-1.5 text-sm text-fd-primary-foreground hover:opacity-90"
+          >
             {idx + 1 >= QUESTIONS.length ? "查看结果" : "下一题"}
           </button>
         </div>

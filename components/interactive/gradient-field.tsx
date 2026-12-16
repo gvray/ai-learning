@@ -61,7 +61,9 @@ function contour(level: number, step = 0.2) {
 
 export default function GradientField() {
   const [lr, setLr] = useState(0.05);
-  const [path, setPath] = useState<{ w1: number; w2: number }[]>([{ w1: 1.0, w2: 2.0 }]);
+  const [path, setPath] = useState<{ w1: number; w2: number }[]>([
+    { w1: 1.0, w2: 2.0 },
+  ]);
 
   const cur = path[path.length - 1];
   const g = gradL(cur.w1, cur.w2);
@@ -89,17 +91,44 @@ export default function GradientField() {
 
   return (
     <div className="not-prose my-6 rounded-xl border border-fd-border bg-fd-card p-4">
-      <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label="梯度与等高线可视化">
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="w-full"
+        role="img"
+        aria-label="梯度与等高线可视化"
+      >
         {/* 等高线 */}
         {levels.map((lv) => {
           const segs = contour(lv);
-          return segs.map((s, i) => (
-            <line key={`c-${lv}-${i}`} x1={s.x1} y1={s.y1} x2={s.x2} y2={s.y2} className="stroke-blue-500/40" strokeWidth={0.8} />
+          return segs.map((s) => (
+            <line
+              key={`c-${lv}-${s.x1.toFixed(1)}-${s.y1.toFixed(1)}`}
+              x1={s.x1}
+              y1={s.y1}
+              x2={s.x2}
+              y2={s.y2}
+              className="stroke-blue-500/40"
+              strokeWidth={0.8}
+            />
           ));
         })}
         {/* 轴 */}
-        <line x1={0} y1={o.y} x2={W} y2={o.y} className="stroke-fd-border" strokeWidth={1} />
-        <line x1={o.x} y1={0} x2={o.x} y2={H} className="stroke-fd-border" strokeWidth={1} />
+        <line
+          x1={0}
+          y1={o.y}
+          x2={W}
+          y2={o.y}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
+        <line
+          x1={o.x}
+          y1={0}
+          x2={o.x}
+          y2={H}
+          className="stroke-fd-border"
+          strokeWidth={1}
+        />
 
         {/* 路径 */}
         {path.map((p, i) => {
@@ -108,7 +137,7 @@ export default function GradientField() {
           const prev = toPx(path[i - 1].w1, path[i - 1].w2);
           return (
             <line
-              key={`p-${i}`}
+              key={`path-${prev.x.toFixed(1)}-${prev.y.toFixed(1)}`}
               x1={prev.x}
               y1={prev.y}
               x2={px.x}
@@ -120,7 +149,14 @@ export default function GradientField() {
           );
         })}
         <defs>
-          <marker id="arrow" markerWidth="6" markerHeight="6" refX="3" refY="3" orient="auto">
+          <marker
+            id="arrow"
+            markerWidth="6"
+            markerHeight="6"
+            refX="3"
+            refY="3"
+            orient="auto"
+          >
             <path d="M0,0 L6,3 L0,6 Z" className="fill-emerald-500" />
           </marker>
         </defs>
@@ -129,7 +165,14 @@ export default function GradientField() {
         <circle cx={curPx.x} cy={curPx.y} r={4} className="fill-emerald-600" />
 
         {/* 梯度向量（红，上升方向） */}
-        <line x1={curPx.x} y1={curPx.y} x2={gradEnd.x} y2={gradEnd.y} className="stroke-rose-500" strokeWidth={2} />
+        <line
+          x1={curPx.x}
+          y1={curPx.y}
+          x2={gradEnd.x}
+          y2={gradEnd.y}
+          className="stroke-rose-500"
+          strokeWidth={2}
+        />
         {/* 负梯度向量（蓝，下降方向） */}
         <line
           x1={curPx.x}
@@ -143,9 +186,16 @@ export default function GradientField() {
       </svg>
 
       <div className="mt-4 grid gap-2 font-mono text-sm sm:grid-cols-2">
-        <Readout label="当前 (w1,w2)" value={`(${cur.w1.toFixed(2)}, ${cur.w2.toFixed(2)})`} />
+        <Readout
+          label="当前 (w1,w2)"
+          value={`(${cur.w1.toFixed(2)}, ${cur.w2.toFixed(2)})`}
+        />
         <Readout label="L" value={L(cur.w1, cur.w2).toFixed(2)} />
-        <Readout label="∇L" value={`(${g.dw1.toFixed(2)}, ${g.dw2.toFixed(2)})`} color="text-rose-500" />
+        <Readout
+          label="∇L"
+          value={`(${g.dw1.toFixed(2)}, ${g.dw2.toFixed(2)})`}
+          color="text-rose-500"
+        />
         <Readout label="|∇L|" value={gLen.toFixed(2)} />
       </div>
 
@@ -154,26 +204,51 @@ export default function GradientField() {
           <span className="text-fd-muted-foreground">学习率</span>
           <code className="text-fd-foreground">{lr.toFixed(3)}</code>
         </div>
-        <input type="range" min={0.005} max={0.15} step={0.005} value={lr} onChange={(e) => setLr(Number(e.target.value))} className="w-full accent-emerald-500" />
+        <input
+          type="range"
+          min={0.005}
+          max={0.15}
+          step={0.005}
+          value={lr}
+          onChange={(e) => setLr(Number(e.target.value))}
+          className="w-full accent-emerald-500"
+        />
       </div>
 
       <div className="mt-3 flex flex-wrap gap-2">
-        <button type="button" onClick={step} className="rounded-md bg-fd-primary px-3 py-1.5 text-sm text-fd-primary-foreground hover:opacity-90">
+        <button
+          type="button"
+          onClick={step}
+          className="rounded-md bg-fd-primary px-3 py-1.5 text-sm text-fd-primary-foreground hover:opacity-90"
+        >
           沿负梯度走一步
         </button>
-        <button type="button" onClick={reset} className="rounded-md border border-fd-border px-3 py-1.5 text-sm hover:bg-fd-muted">
+        <button
+          type="button"
+          onClick={reset}
+          className="rounded-md border border-fd-border px-3 py-1.5 text-sm hover:bg-fd-muted"
+        >
           重置
         </button>
       </div>
       <p className="mt-3 text-xs text-fd-muted-foreground">
-        蓝点云是等高线（同 L 值）。红色实线 = 梯度方向（上升最快），蓝色虚线 = 负梯度（下降最快），
+        蓝点云是等高线（同 L 值）。红色实线 = 梯度方向（上升最快），蓝色虚线 =
+        负梯度（下降最快），
         垂直于等高线。点"走一步"看绿色路径如何沿负梯度下山。试把学习率调大，看路径震荡甚至发散。
       </p>
     </div>
   );
 }
 
-function Readout({ label, value, color }: { label: string; value: string; color?: string }) {
+function Readout({
+  label,
+  value,
+  color,
+}: {
+  label: string;
+  value: string;
+  color?: string;
+}) {
   return (
     <div className="flex items-center justify-between rounded-md bg-fd-muted/40 px-2.5 py-1.5">
       <span className="text-fd-muted-foreground text-xs">{label}</span>

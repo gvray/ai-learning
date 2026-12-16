@@ -51,14 +51,18 @@ export default function AgentLoopDemo() {
   return (
     <div className="not-prose my-6 rounded-xl border border-fd-border bg-fd-card p-4">
       <div className="mb-3 rounded-md bg-fd-muted/40 px-3 py-2 text-xs">
-        任务：<code className="font-mono text-fd-foreground">查北京天气，如果高于 30℃ 提醒防晒</code>
+        任务：
+        <code className="font-mono text-fd-foreground">
+          查北京天气，如果高于 30℃ 提醒防晒
+        </code>
       </div>
 
       {/* 循环可视化 */}
       <div className="mb-3 flex items-center justify-center gap-2">
         {["观察", "思考", "行动"].map((p) => {
           const active = current.phase === p;
-          const color = p === "观察" ? "#3b82f6" : p === "思考" ? "#8b5cf6" : "#10b981";
+          const color =
+            p === "观察" ? "#3b82f6" : p === "思考" ? "#8b5cf6" : "#10b981";
           return (
             <div key={p} className="flex items-center gap-2">
               <div
@@ -71,7 +75,9 @@ export default function AgentLoopDemo() {
               >
                 {p}
               </div>
-              {p !== "行动" && <span className="text-fd-muted-foreground">→</span>}
+              {p !== "行动" && (
+                <span className="text-fd-muted-foreground">→</span>
+              )}
             </div>
           );
         })}
@@ -86,16 +92,26 @@ export default function AgentLoopDemo() {
       </div>
 
       {/* 当前步骤详情 */}
-      <div className="rounded-lg border border-fd-border p-3" style={{ borderLeftColor: current.color, borderLeftWidth: 3 }}>
+      <div
+        className="rounded-lg border border-fd-border p-3"
+        style={{ borderLeftColor: current.color, borderLeftWidth: 3 }}
+      >
         <div className="flex items-center gap-2">
-          <span className="rounded px-1.5 py-0.5 text-[10px] font-medium text-white" style={{ backgroundColor: current.color }}>
+          <span
+            className="rounded px-1.5 py-0.5 text-[10px] font-medium text-white"
+            style={{ backgroundColor: current.color }}
+          >
             {current.phase}
           </span>
-          <span className="text-[10px] text-fd-muted-foreground">步骤 {step + 1} / {STEPS.length}</span>
+          <span className="text-[10px] text-fd-muted-foreground">
+            步骤 {step + 1} / {STEPS.length}
+          </span>
         </div>
         <p className="mt-1.5 text-xs text-fd-foreground">{current.detail}</p>
         {current.action && (
-          <code className="mt-1.5 block rounded bg-fd-muted/60 px-2 py-1 text-[11px] text-fd-foreground">{current.action}</code>
+          <code className="mt-1.5 block rounded bg-fd-muted/60 px-2 py-1 text-[11px] text-fd-foreground">
+            {current.action}
+          </code>
         )}
       </div>
 
@@ -126,8 +142,10 @@ export default function AgentLoopDemo() {
       </div>
 
       <p className="mt-3 text-xs text-fd-muted-foreground">
-        每轮 LLM 观察当前状态（含工具返回），思考下一步，行动（调工具或给答案）。
-        没给最终答案就带新结果继续循环；给了答案则结束。max_steps 是安全网——防这种循环无限转。
+        每轮 LLM
+        观察当前状态（含工具返回），思考下一步，行动（调工具或给答案）。
+        没给最终答案就带新结果继续循环；给了答案则结束。max_steps
+        是安全网——防这种循环无限转。
       </p>
     </div>
   );
